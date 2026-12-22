@@ -23,7 +23,11 @@ import os
 import re
 import sys
 import threading
+import time
 import zipfile
+from datetime import date as _date
+from datetime import datetime as _datetime
+from datetime import timedelta as _timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -1599,7 +1603,113 @@ def _set_workbook_full_calc_on_load(wb_xml_bytes: bytes) -> bytes:
     return LET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def _values_exact_equal(expected: Any, is_text: bool, actual: Any) -> bool:
+_EXCEL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EXCEL_EPOCH = _date(1899, 12, 30)
+_EXCEL_MIN_DATE = _date(1900, 3, 1)
+_EXCEL_MAX_DATE = _date(9999, 12, 31)
+
+
+def _parse_excel_date_serial(val: Any) -> Tuple[_date, int]:
+    """把 date: true 的输入严格解析为 (日历日, Excel 1900 序列号)。
+
+    仅接受严格 ISO 'YYYY-MM-DD' 字符串（strip 后）或 datetime.date（非 datetime）。
+    拒绝 bool/int/斜杠格式/非法月日等，并限定 1900-03-01..9999-12-31 以规避
+    Excel 1900 闰年 bug。序列号与 Excel ToOADate() 完全一致。
+    """
+    if isinstance(val, _datetime):
+        raise ValueError(
+            "date: true 仅接受严格 ISO 'YYYY-MM-DD' 字符串或 datetime.date，"
+            f"不接受 datetime：{val!r}"
+        )
+    if isinstance(val, _date):
+        dt = val
+    elif isinstance(val, str):
+        text = val.strip()
+        if not _EXCEL_DATE_RE.match(text):
+            raise ValueError(
+                "date: true 仅接受严格 ISO 'YYYY-MM-DD' 字符串（如 2024-12-31），"
+                f"非法日期：{val!r}"
+            )
+        try:
+            y, m, d = int(text[0:4]), int(text[5:7]), int(text[8:10])
+            dt = _date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(
+                f"date: true 日期不是合法日历日（{val!r}）：{exc}"
+            ) from exc
+    else:
+        raise ValueError(
+            "date: true 仅接受严格 ISO 'YYYY-MM-DD' 字符串或 datetime.date，"
+            f"非法类型 {type(val).__name__}：{val!r}"
+        )
+    if not (_EXCEL_MIN_DATE <= dt <= _EXCEL_MAX_DATE):
+        raise ValueError(
+            "date: true 日期必须在 1900-03-01 至 9999-12-31 区间内"
+            f"（规避 Excel 1900-02-29 闰年 bug），实得：{dt.isoformat()}"
+        )
+    return dt, (dt - _EXCEL_EPOCH).days
+
+
+def _workbook_uses_date1904(wb_xml_bytes: bytes) -> bool:
+    """检测 xl/workbook.xml 的 <workbookPr date1904="1|true"> 开关。"""
+    if not wb_xml_bytes:
+        return False
+    parser = LET if LET is not None else None
+    if parser is not None:
+        root = parser.fromstring(wb_xml_bytes)
+    else:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(wb_xml_bytes)
+    if root is None:
+        return False
+    wb_pr = root.find(NS_TAG + "workbookPr")
+    if wb_pr is None:
+        for elem in root.iter():
+            if elem.tag == NS_TAG + "workbookPr" or elem.tag.endswith("}workbookPr"):
+                wb_pr = elem
+                break
+    if wb_pr is None:
+        return False
+    raw = wb_pr.attrib.get("date1904")
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true")
+
+
+def _values_exact_equal(
+    expected: Any, is_text: bool, actual: Any, is_date: bool = False
+) -> bool:
+    if is_date:
+        # expected 为 Excel 1900 序列号（int）；按日期语义严格比对，文本一律拒绝
+        if isinstance(actual, bool):
+            return False
+        if isinstance(actual, _datetime):
+            try:
+                exp_date = _EXCEL_EPOCH + _timedelta(days=int(expected))
+            except (TypeError, ValueError, OverflowError):
+                return False
+            return (
+                actual.date() == exp_date
+                and actual.hour == 0
+                and actual.minute == 0
+                and actual.second == 0
+                and actual.microsecond == 0
+            )
+        if isinstance(actual, _date):
+            try:
+                exp_date = _EXCEL_EPOCH + _timedelta(days=int(expected))
+            except (TypeError, ValueError, OverflowError):
+                return False
+            return actual == exp_date
+        if isinstance(actual, (int, float, Decimal)):
+            try:
+                return Decimal(str(actual)) == Decimal(str(expected))
+            except (InvalidOperation, ValueError, TypeError):
+                return False
+        if isinstance(actual, str):
+            return False
+        return False
     if expected is None:
         return actual is None
     if isinstance(expected, bool):
@@ -1619,7 +1729,7 @@ def _self_verify_patched_output(
     out_full: Path,
     patched_xml_paths: Set[str],
     force_full_calc: bool,
-    expected_writes: Dict[str, List[Tuple[int, int, Any, bool]]],
+    expected_writes: Dict[str, List[Tuple[int, int, Any, bool, bool]]],
     expected_formulas: Dict[str, Dict[Tuple[int, int], str]],
 ) -> Dict[str, Any]:
     """100% 正确率回读自检：校验非目标 ZIP 组件 CRC32、全部写入值及全部原公式零改动。"""
@@ -1659,13 +1769,15 @@ def _self_verify_patched_output(
                     grid = _normalize_calamine_grid(
                         cwb.get_sheet_by_name(sname).to_python(skip_empty_area=False)
                     )
-                    for r1, c1, exp_val, exp_is_text in items:
+                    for r1, c1, exp_val, exp_is_text, exp_is_date in items:
                         act_val = (
                             grid[r1 - 1][c1 - 1]
                             if (r1 - 1 < len(grid) and c1 - 1 < len(grid[r1 - 1]))
                             else None
                         )
-                        if not _values_exact_equal(exp_val, exp_is_text, act_val):
+                        if not _values_exact_equal(
+                            exp_val, exp_is_text, act_val, is_date=exp_is_date
+                        ):
                             raise RuntimeError(
                                 f"自检失败：{sname}!{get_column_letter(c1)}{r1} 写入回读不一致"
                                 f"（预期 {exp_val!r}，实得 {act_val!r}）。"
@@ -1707,9 +1819,11 @@ def _self_verify_patched_output(
         if sname not in dg_out:
             raise RuntimeError(f"自检失败：输出缺失工作表 {sname}。")
         grid = dg_out[sname]
-        for r1, c1, exp_val, exp_is_text in items:
+        for r1, c1, exp_val, exp_is_text, exp_is_date in items:
             act_val = grid[r1 - 1][c1 - 1] if (r1 - 1 < len(grid) and c1 - 1 < len(grid[r1 - 1])) else None
-            if not _values_exact_equal(exp_val, exp_is_text, act_val):
+            if not _values_exact_equal(
+                exp_val, exp_is_text, act_val, is_date=exp_is_date
+            ):
                 raise RuntimeError(
                     f"自检失败：{sname}!{get_column_letter(c1)}{r1} 写入回读不一致（预期 {exp_val!r}，实得 {act_val!r}）。"
                 )
@@ -1771,9 +1885,26 @@ def patch_xlsx_values_fast(
         if missing_sheets:
             raise KeyError(f"模板中找不到工作表：{missing_sheets}")
 
+        has_date_op = any(
+            isinstance(op, dict) and bool(op.get("date"))
+            for ops in updates.values()
+            if isinstance(ops, list)
+            for op in ops
+        )
+        if has_date_op:
+            try:
+                wb_xml_bytes = zin.read("xl/workbook.xml")
+            except KeyError:
+                wb_xml_bytes = b""
+            if _workbook_uses_date1904(wb_xml_bytes):
+                raise ValueError(
+                    "模板启用了 1904 日期系统（workbookPr date1904），"
+                    "拒绝 date: true 写入（序列号会与 Excel 相差 1462 天/约 4 年）。"
+                )
+
         xml_to_sheet = {name_to_xml[sn]: sn for sn in updates.keys()}
         patched_blobs: Dict[str, bytes] = {}
-        expected_writes: Dict[str, List[Tuple[int, int, Any, bool]]] = {}
+        expected_writes: Dict[str, List[Tuple[int, int, Any, bool, bool]]] = {}
         expected_formulas: Dict[str, Dict[Tuple[int, int], str]] = {}
 
         for xml_path, sname in xml_to_sheet.items():
@@ -1830,26 +1961,44 @@ def patch_xlsx_values_fast(
                         c_el.remove(child)
 
                 val = op.get("value")
-                is_text = bool(op.get("text")) or (isinstance(val, str) and not _looks_plain_number(val))
-                if val is None:
+                is_date = bool(op.get("date"))
+                is_explicit_text = bool(op.get("text"))
+                if is_date and is_explicit_text:
+                    raise ValueError(
+                        "date: true 与 text: true 不能同时设置："
+                        f"{sname}!{get_column_letter(c1)}{r1}"
+                    )
+                if is_date:
+                    _, serial = _parse_excel_date_serial(val)
                     c_el.attrib.pop("t", None)
-                elif isinstance(val, bool):
-                    c_el.set("t", "b")
                     v_el = LET.SubElement(c_el, TAG_V)
-                    v_el.text = "1" if val else "0"
-                elif is_text:
-                    c_el.set("t", "inlineStr")
-                    is_el = LET.SubElement(c_el, TAG_IS)
-                    t_el = LET.SubElement(is_el, TAG_T)
-                    t_el.set(f"{{{XML_NS}}}space", "preserve")
-                    t_el.text = str(val)
+                    v_el.text = str(serial)
+                    exp_val: Any = serial
+                    is_text = False
                 else:
-                    c_el.attrib.pop("t", None)
-                    v_el = LET.SubElement(c_el, TAG_V)
-                    v_el.text = str(val).strip()
+                    is_text = is_explicit_text or (
+                        isinstance(val, str) and not _looks_plain_number(val)
+                    )
+                    exp_val = val
+                    if val is None:
+                        c_el.attrib.pop("t", None)
+                    elif isinstance(val, bool):
+                        c_el.set("t", "b")
+                        v_el = LET.SubElement(c_el, TAG_V)
+                        v_el.text = "1" if val else "0"
+                    elif is_text:
+                        c_el.set("t", "inlineStr")
+                        is_el = LET.SubElement(c_el, TAG_IS)
+                        t_el = LET.SubElement(is_el, TAG_T)
+                        t_el.set(f"{{{XML_NS}}}space", "preserve")
+                        t_el.text = str(val)
+                    else:
+                        c_el.attrib.pop("t", None)
+                        v_el = LET.SubElement(c_el, TAG_V)
+                        v_el.text = str(val).strip()
 
                 if verify_after:
-                    expected_writes[sname].append((r1, c1, val, is_text))
+                    expected_writes[sname].append((r1, c1, exp_val, is_text, is_date))
                 written_cells += 1
                 if r1 > max_r_seen:
                     max_r_seen = r1
@@ -1898,6 +2047,106 @@ def patch_xlsx_values_fast(
     }
     out_res.update(verify_info)
     return out_res
+
+
+def patch_xlsx_batch_fast(
+    jobs: List[Dict[str, Any]],
+    *,
+    default_check_formulas: bool = True,
+    default_force_full_calc: bool = True,
+    default_verify_after: bool = True,
+) -> Dict[str, Any]:
+    """单进程批量无损补丁：逐 job 调用 patch_xlsx_values_fast，单任务异常隔离。"""
+    batch_t0 = time.perf_counter()
+    if not isinstance(jobs, list) or not jobs:
+        return {
+            "ok": False,
+            "command": "patch-batch",
+            "total": len(jobs) if isinstance(jobs, list) else 0,
+            "passedCount": 0,
+            "failedCount": 0,
+            "elapsedMs": int(round((time.perf_counter() - batch_t0) * 1000)),
+            "results": [],
+            "error": "jobs 必须是非空列表" if not isinstance(jobs, list) else "jobs 不能为空",
+        }
+
+    results: List[Dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    for idx, job in enumerate(jobs):
+        job_t0 = time.perf_counter()
+        tpl_raw: Any = None
+        out_raw: Any = None
+        try:
+            if not isinstance(job, dict):
+                raise ValueError(f"job 必须是对象，实得 {type(job).__name__}")
+            tpl_raw = job.get("template") or job.get("templatePath")
+            out_raw = job.get("output") or job.get("outputPath")
+            if not tpl_raw:
+                raise ValueError("job 缺少 template/templatePath")
+            if not out_raw:
+                raise ValueError("job 缺少 output/outputPath")
+            updates = job.get("updates")
+            if not isinstance(updates, dict):
+                raise ValueError("job 缺少 updates 字典")
+
+            check_formulas = default_check_formulas
+            if job.get("checkFormulas") is not None:
+                check_formulas = bool(job.get("checkFormulas"))
+            if job.get("noCheckFormulas"):
+                check_formulas = False
+
+            force_full_calc = default_force_full_calc
+            if job.get("forceFullCalc") is not None:
+                force_full_calc = bool(job.get("forceFullCalc"))
+            if job.get("noForceCalc"):
+                force_full_calc = False
+
+            verify_after = default_verify_after
+            if job.get("verifyAfter") is not None:
+                verify_after = bool(job.get("verifyAfter"))
+            if job.get("noVerify"):
+                verify_after = False
+
+            res = patch_xlsx_values_fast(
+                template_path=Path(str(tpl_raw)),
+                output_path=Path(str(out_raw)),
+                updates=updates,
+                check_formulas=check_formulas,
+                force_full_calc=force_full_calc,
+                verify_after=verify_after,
+            )
+            res["index"] = idx
+            res["elapsedMs"] = int(round((time.perf_counter() - job_t0) * 1000))
+            results.append(res)
+            passed += 1
+        except Exception as exc:
+            failed += 1
+            results.append(
+                {
+                    "index": idx,
+                    "ok": False,
+                    "templatePath": (
+                        str(Path(str(tpl_raw)).resolve()) if tpl_raw else None
+                    ),
+                    "outputPath": (
+                        str(Path(str(out_raw)).resolve()) if out_raw else None
+                    ),
+                    "error": str(exc),
+                    "elapsedMs": int(round((time.perf_counter() - job_t0) * 1000)),
+                }
+            )
+
+    total = len(jobs)
+    return {
+        "ok": failed == 0 and total > 0,
+        "command": "patch-batch",
+        "total": total,
+        "passedCount": passed,
+        "failedCount": failed,
+        "elapsedMs": int(round((time.perf_counter() - batch_t0) * 1000)),
+        "results": results,
+    }
 
 
 def _looks_plain_number(s: str) -> bool:
@@ -1961,6 +2210,39 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _cmd_patch_batch(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest).resolve()
+    raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    if isinstance(raw, dict):
+        jobs = raw.get("jobs")
+    else:
+        jobs = raw
+
+    base_dir = manifest_path.parent
+    resolved_jobs: Any = jobs
+    if isinstance(jobs, list):
+        resolved_jobs = []
+        for job in jobs:
+            if not isinstance(job, dict):
+                resolved_jobs.append(job)
+                continue
+            new_job = dict(job)
+            for key in ("template", "templatePath", "output", "outputPath"):
+                if key in new_job and new_job[key] not in (None, ""):
+                    p = Path(str(new_job[key]))
+                    if not p.is_absolute():
+                        p = base_dir / p
+                    new_job[key] = str(p)
+            resolved_jobs.append(new_job)
+
+    res = patch_xlsx_batch_fast(
+        resolved_jobs,
+        default_check_formulas=not args.no_check_formulas,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_engine_info(_: argparse.Namespace) -> int:
     print(
         json.dumps(
@@ -1992,6 +2274,11 @@ def main() -> int:
     p_patch.add_argument("--no-check-formulas", action="store_true", help="跳过公式/合并从属格保护（不建议）")
     p_patch.add_argument("--recalc", action="store_true", help="补丁后调用 excel_batch.ps1 -Action recalc 重算公式缓存")
     p_patch.set_defaults(func=_cmd_patch)
+
+    p_pbatch = sub.add_parser("patch-batch", help="单进程批量无损补丁（逐任务异常隔离）")
+    p_pbatch.add_argument("--manifest", required=True, help="批量补丁清单 JSON（{\"jobs\": [...]} 或顶层数组）")
+    p_pbatch.add_argument("--no-check-formulas", action="store_true", help="跳过公式/合并从属格保护（不建议）")
+    p_pbatch.set_defaults(func=_cmd_patch_batch)
 
     args = parser.parse_args()
     try:

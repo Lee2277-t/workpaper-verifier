@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import math
 import os
 import re
@@ -120,9 +121,43 @@ SUM_RANGE_RE = re.compile(r"(\$?[A-Z]{1,3}\$?\d+)\s*:\s*(\$?[A-Z]{1,3}\$?\d+)", 
 SUM_SINGLE_REF_RE = re.compile(r"(?<![!A-Za-z0-9_])\$?([A-Z]{1,3})\$?(\d+)(?!\s*:)(?![A-Za-z0-9_(\"])")
 CELL_COORD_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)$", re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?$")
-EXCEL_ERR_IN_FORMULA_RE = re.compile(r"#REF!|#NAME\?|#VALUE!|#DIV/0!|#N/A|#NUM!|#NULL!", re.IGNORECASE)
+# 公式文本中可能出现的、需要先隔离的片段：
+# 1) 双引号字符串字面量（"" 为转义）；
+# 2) 单引号工作表名（'' 为转义），仅匹配其后紧跟 ! 的片段。
+# 两者用同一个正则一次剥离，避免单引号被先剥双引号后的残留文字干扰。
+EXCEL_FORMULA_QUOTED_RE = re.compile(
+    r'"(?:[^"]|"")*"'
+    r"|'(?:[^']|'')*'(?=!)"
+)
+EXCEL_ERR_IN_FORMULA_RE = re.compile(
+    r"#REF!|#NAME\?|#VALUE!|#DIV/0!|#N/A|#NUM!|#NULL!|#SPILL!|#CALC!",
+    re.IGNORECASE,
+)
 
 EXCEL_BATCH_PS1 = Path(__file__).resolve().parent / "excel_batch.ps1"
+EXCEL_DAEMON_CLIENT_PY = Path(__file__).resolve().parent / "excel_daemon_client.py"
+
+
+def _excel_daemon_enabled() -> bool:
+    value = os.environ.get("WORKPAPER_EXCEL_DAEMON", "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_excel_daemon_client() -> Any:
+    try:
+        import excel_daemon_client  # type: ignore
+
+        return excel_daemon_client
+    except Exception:
+        return None
+
+
+def _daemon_failure_detail(payload: Any, action: str) -> str:
+    try:
+        text = json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        text = str(payload)
+    return text.strip()[:400] or f"{action} 守护进程返回失败"
 
 
 def formula_text(val: Any) -> Optional[str]:
@@ -274,16 +309,25 @@ def _grid_dims(grid: Any) -> Tuple[int, int]:
 # ---------------- 1. 模板公式与宏保真比对（复用 SHA-256 指纹缓存或流式读取） ----------------
 
 
-def _template_cache_file(tpl_path: Path, cache_dir: Optional[Path] = None) -> Optional[Path]:
+def _template_cache_file(
+    tpl_path: Path,
+    cache_dir: Optional[Path] = None,
+    template_sha: Optional[str] = None,
+) -> Optional[Path]:
     cd = cache_dir if cache_dir is not None else _default_fp_cache_dir()
     if cd is None:
         return None
-    return cd / f"{_file_sha256(tpl_path)}.json"
+    sha = template_sha if template_sha is not None else _file_sha256(tpl_path)
+    return cd / f"{sha}.json"
 
 
-def _load_template_formulas_map(tpl_path: Path, cache_dir: Optional[Path] = None) -> Tuple[List[str], Dict[str, List[Any]], bool]:
+def _load_template_formulas_map(
+    tpl_path: Path,
+    cache_dir: Optional[Path] = None,
+    template_sha: Optional[str] = None,
+) -> Tuple[List[str], Dict[str, List[Any]], bool]:
     """返回 (sheetnames, { sheet: [(row1, col1, formula), ...] }, used_cache)。"""
-    cfile = _template_cache_file(tpl_path, cache_dir)
+    cfile = _template_cache_file(tpl_path, cache_dir, template_sha=template_sha)
     if cfile is not None and cfile.exists():
         try:
             orj = _get_orjson()
@@ -339,11 +383,14 @@ def check_template_preservation(
     warnings: List[Dict[str, Any]],
     cache_dir: Optional[Path] = None,
     preloaded: Optional[Tuple[List[str], Dict[str, List[Any]], bool]] = None,
+    template_sha: Optional[str] = None,
 ) -> Dict[str, Any]:
     if preloaded is not None:
         tpl_names, tpl_fmap, used_cache = preloaded
     else:
-        tpl_names, tpl_fmap, used_cache = _load_template_formulas_map(tpl_path, cache_dir=cache_dir)
+        tpl_names, tpl_fmap, used_cache = _load_template_formulas_map(
+            tpl_path, cache_dir=cache_dir, template_sha=template_sha
+        )
     del_name_set = set(del_names)
     tpl_formulas = 0
     lost_count = 0
@@ -598,6 +645,567 @@ def _compute_row_substantive(
     return row_has_substantive, last_substantive_row
 
 
+_MAX_XLSX_ROW = 1048576
+_MAX_XLSX_COL = 16384
+_SAME_SHEET_CELL_AT_RE = re.compile(r"\$?([A-Za-z]{1,3})\$?(\d+)")
+_MAX_SAME_COL_RANGE_ROWS = 100000
+
+
+def _parse_same_sheet_cell_ref_at(s: str, pos: int) -> Optional[Tuple[int, int, int]]:
+    """单遍词法扫描辅助：在 pos 处解析一个不含表前缀的单元格引用，返回 (row, col, end)。"""
+    m = _SAME_SHEET_CELL_AT_RE.match(s, pos)
+    if not m:
+        return None
+    end = m.end()
+    if end < len(s):
+        nxt = s[end]
+        if nxt.isalnum() or nxt in "_$(![.":
+            return None
+    col = _col_letter_to_idx_fast(m.group(1).upper())
+    row = int(m.group(2))
+    if col < 1 or col > _MAX_XLSX_COL or row < 1 or row > _MAX_XLSX_ROW:
+        return None
+    return row, col, end
+
+
+def _scan_sheet_word(s: str, pos: int) -> Tuple[str, int]:
+    j = pos
+    n = len(s)
+    while j < n:
+        ch = s[j]
+        if ch.isalnum() or ch in "_.":
+            j += 1
+        else:
+            break
+    return s[pos:j], j
+
+
+def _skip_sheet_ref_token(s: str, pos: int) -> int:
+    """跳过跨表/外部引用 `Sheet!A1:B2` 中的引用部分（pos 指向 `!` 之后）。"""
+    n = len(s)
+    ref = _parse_same_sheet_cell_ref_at(s, pos)
+    if ref is not None:
+        _, _, end = ref
+        j = end
+        while j < n and s[j].isspace():
+            j += 1
+        if j < n and s[j] == ":":
+            k = j + 1
+            while k < n and s[k].isspace():
+                k += 1
+            ref2 = _parse_same_sheet_cell_ref_at(s, k)
+            if ref2 is not None:
+                return ref2[2]
+        return end
+    if pos < n and (s[pos].isalpha() or s[pos] == "_"):
+        _, end = _scan_sheet_word(s, pos)
+        return end
+    return pos + 1
+
+
+def _extract_same_sheet_static_refs(
+    ft: str, sname: str
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int, int, int]]]:
+    """单遍词法扫描公式中的同表静态引用。
+
+    跳过双引号字符串字面量、外部工作簿引用 [...]、函数名以及跨表引用；
+    仅保留引用表名等于当前 sname（含单引号表名与 '' 转义）的单元格/区域引用。
+    INDIRECT/OFFSET 的字符串参数因此不会产出虚假静态依赖。
+    """
+    singles: List[Tuple[int, int]] = []
+    ranges: List[Tuple[int, int, int, int]] = []
+    if not isinstance(ft, str):
+        return singles, ranges
+    s = ft
+    n = len(s)
+    i = 1 if s.startswith("=") else 0
+    sn_cf = str(sname).casefold()
+
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if s[i] == '"':
+                    if i + 1 < n and s[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            j = s.find("]", i + 1)
+            if j == -1:
+                break
+            i = j + 1
+            if i < n and (s[i].isalpha() or s[i] == "_"):
+                _, wend = _scan_sheet_word(s, i)
+                if wend < n and s[wend] == "!":
+                    i = _skip_sheet_ref_token(s, wend + 1)
+            continue
+        if ch == "'":
+            j = i + 1
+            chars: List[str] = []
+            closed = False
+            while j < n:
+                if s[j] == "'":
+                    if j + 1 < n and s[j + 1] == "'":
+                        chars.append("'")
+                        j += 2
+                        continue
+                    j += 1
+                    closed = True
+                    break
+                chars.append(s[j])
+                j += 1
+            if not closed:
+                break
+            sheet_name = "".join(chars)
+            if j < n and s[j] == "!":
+                is_same = (
+                    "[" not in sheet_name
+                    and "]" not in sheet_name
+                    and sheet_name.casefold() == sn_cf
+                )
+                if is_same:
+                    i = j + 1
+                    continue
+                i = _skip_sheet_ref_token(s, j + 1)
+                continue
+            i = j
+            continue
+        ref = _parse_same_sheet_cell_ref_at(s, i)
+        if ref is not None:
+            r1, c1, end = ref
+            j = end
+            while j < n and s[j].isspace():
+                j += 1
+            if j < n and s[j] == ":":
+                k = j + 1
+                while k < n and s[k].isspace():
+                    k += 1
+                ref2 = _parse_same_sheet_cell_ref_at(s, k)
+                if ref2 is not None:
+                    r2, c2, end2 = ref2
+                    ranges.append((min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)))
+                    i = end2
+                    continue
+            singles.append((r1, c1))
+            i = end
+            continue
+        if ch.isalpha() or ch == "_":
+            word, wend = _scan_sheet_word(s, i)
+            j = wend
+            while j < n and s[j].isspace():
+                j += 1
+            if j < n and s[j] == "!":
+                if word.casefold() == sn_cf:
+                    i = j + 1
+                    continue
+                i = _skip_sheet_ref_token(s, j + 1)
+                continue
+            if j < n and s[j] == "(":
+                # 函数名：跳过名称，保留括号继续扫描参数
+                i = wend
+                continue
+            i = wend
+            continue
+        if ch == "!":
+            # 兜底：任何未被识别为同表的跨表感叹号，跳过其后的单元格/区域引用
+            i = _skip_sheet_ref_token(s, i + 1)
+            continue
+        i += 1
+    return singles, ranges
+
+
+def _get_formula_text_at(
+    grid_f: Any,
+    is_sparse_f: bool,
+    f_by_row: Dict[int, Dict[int, str]],
+    r: int,
+    c: int,
+) -> Optional[str]:
+    if is_sparse_f:
+        row_map = f_by_row.get(r)
+        if not row_map:
+            return None
+        return row_map.get(c)
+    return formula_text(_grid_val(grid_f, r, c))
+
+
+def _cell_depends_on_same_sheet(
+    start_rc: Tuple[int, int],
+    target_rc: Tuple[int, int],
+    sname: str,
+    grid_f: Any,
+    is_sparse_f: bool,
+    f_by_row: Dict[int, Dict[int, str]],
+    max_nodes: int = 512,
+) -> bool:
+    """判断候选公式格 start_rc 是否直接/间接依赖同表 SUM 格 target_rc。"""
+    if start_rc == target_rc:
+        return False
+    if _get_formula_text_at(grid_f, is_sparse_f, f_by_row, start_rc[0], start_rc[1]) is None:
+        return False
+    target_r, target_c = target_rc
+    visited: Set[Tuple[int, int]] = {start_rc}
+    stack: List[Tuple[int, int]] = [start_rc]
+    nodes = 0
+    scanned_range_cells = 0
+    range_cell_cap = 20000
+
+    while stack and nodes < max_nodes:
+        cur = stack.pop()
+        nodes += 1
+        ft = _get_formula_text_at(grid_f, is_sparse_f, f_by_row, cur[0], cur[1])
+        if not ft:
+            continue
+        singles, ranges = _extract_same_sheet_static_refs(ft, sname)
+        for ref in singles:
+            if ref == target_rc:
+                return True
+            if ref not in visited and len(visited) < max_nodes:
+                if _get_formula_text_at(grid_f, is_sparse_f, f_by_row, ref[0], ref[1]) is not None:
+                    visited.add(ref)
+                    stack.append(ref)
+        for r1, c1, r2, c2 in ranges:
+            if r1 <= target_r <= r2 and c1 <= target_c <= c2:
+                return True
+            if is_sparse_f:
+                if not f_by_row:
+                    continue
+                for rr, cmap in f_by_row.items():
+                    if rr < r1 or rr > r2:
+                        continue
+                    for cc in cmap.keys():
+                        if c1 <= cc <= c2:
+                            cand = (rr, cc)
+                            if cand not in visited and len(visited) < max_nodes:
+                                visited.add(cand)
+                                stack.append(cand)
+            else:
+                max_r_edge = min(r2, len(grid_f))
+                for rr in range(r1, max_r_edge + 1):
+                    row = grid_f[rr - 1]
+                    max_c_edge = min(c2, len(row))
+                    for cc in range(c1, max_c_edge + 1):
+                        scanned_range_cells += 1
+                        if scanned_range_cells > range_cell_cap:
+                            break
+                        if formula_text(row[cc - 1]) is not None:
+                            cand = (rr, cc)
+                            if cand not in visited and len(visited) < max_nodes:
+                                visited.add(cand)
+                                stack.append(cand)
+                    if scanned_range_cells > range_cell_cap:
+                        break
+    return False
+
+
+class _AdditiveParseError(Exception):
+    pass
+
+
+class _PositiveAdditiveParser:
+    """小型递归下降解析器：仅接受纯正向加总公式。"""
+
+    def __init__(self, text: str, sname: str, col_idx: int) -> None:
+        self.s = text
+        self.n = len(text)
+        self.pos = 0
+        self.sname_cf = str(sname).casefold()
+        self.col_idx = col_idx
+
+    def _error(self) -> _AdditiveParseError:
+        return _AdditiveParseError("invalid pure positive additive formula")
+
+    def _skip_ws(self) -> None:
+        while self.pos < self.n and self.s[self.pos] in " \t\r\n":
+            self.pos += 1
+
+    def _peek(self) -> str:
+        return self.s[self.pos] if self.pos < self.n else ""
+
+    def _scan_identifier(self) -> str:
+        start = self.pos
+        while self.pos < self.n:
+            ch = self.s[self.pos]
+            if ch.isalnum() or ch in "_.":
+                self.pos += 1
+            else:
+                break
+        return self.s[start:self.pos]
+
+    def parse(self) -> Set[int]:
+        rows = self._parse_additive()
+        self._skip_ws()
+        if self.pos != self.n:
+            raise self._error()
+        return rows
+
+    def _parse_additive(self) -> Set[int]:
+        self._skip_ws()
+        while self._peek() == "+":
+            self.pos += 1
+            self._skip_ws()
+        rows = self._parse_term()
+        while True:
+            self._skip_ws()
+            if self._peek() == "+":
+                self.pos += 1
+                rows |= self._parse_term()
+            else:
+                break
+        return rows
+
+    def _parse_term(self) -> Set[int]:
+        self._skip_ws()
+        ch = self._peek()
+        if not ch:
+            raise self._error()
+        if ch == "(":
+            self.pos += 1
+            rows = self._parse_additive()
+            self._skip_ws()
+            if self._peek() != ")":
+                raise self._error()
+            self.pos += 1
+            return rows
+        if ch.isalpha() or ch == "_":
+            save = self.pos
+            word = self._scan_identifier()
+            self._skip_ws()
+            if self._peek() == "(":
+                self.pos += 1
+                return self._parse_function(word)
+            self.pos = save
+            return self._parse_ref_operand(allow_range=False)
+        if ch == "'" or ch == "$":
+            return self._parse_ref_operand(allow_range=False)
+        raise self._error()
+
+    def _parse_function(self, name: str) -> Set[int]:
+        uname = name.upper()
+        if uname == "SUM":
+            return self._parse_ref_args()
+        if uname == "SUBTOTAL":
+            return self._parse_subtotal_args()
+        if uname == "ROUND":
+            return self._parse_round_args()
+        raise self._error()
+
+    def _parse_ref_args(self) -> Set[int]:
+        rows: Set[int] = set()
+        count = 0
+        while True:
+            self._skip_ws()
+            if self._peek() == ")":
+                if count < 1:
+                    raise self._error()
+                self.pos += 1
+                return rows
+            if not self._peek():
+                raise self._error()
+            rows |= self._parse_ref_operand()
+            count += 1
+            self._skip_ws()
+            ch = self._peek()
+            if ch == ",":
+                self.pos += 1
+                continue
+            if ch == ")":
+                self.pos += 1
+                return rows
+            raise self._error()
+
+    def _parse_subtotal_args(self) -> Set[int]:
+        self._skip_ws()
+        start = self.pos
+        while self.pos < self.n and self.s[self.pos].isdigit():
+            self.pos += 1
+        code = self.s[start:self.pos]
+        if code not in ("9", "109"):
+            raise self._error()
+        self._skip_ws()
+        if self._peek() != ",":
+            raise self._error()
+        self.pos += 1
+        return self._parse_ref_args()
+
+    def _parse_round_args(self) -> Set[int]:
+        rows = self._parse_additive()
+        self._skip_ws()
+        if self._peek() != ",":
+            raise self._error()
+        self.pos += 1
+        self._skip_ws()
+        start = self.pos
+        while self.pos < self.n and self.s[self.pos].isdigit():
+            self.pos += 1
+        if self.pos == start:
+            raise self._error()
+        self._skip_ws()
+        if self._peek() != ")":
+            raise self._error()
+        self.pos += 1
+        return rows
+
+    def _consume_sheet_prefix(self) -> None:
+        ch = self._peek()
+        if ch == "'":
+            j = self.pos + 1
+            chars: List[str] = []
+            closed = False
+            while j < self.n:
+                if self.s[j] == "'":
+                    if j + 1 < self.n and self.s[j + 1] == "'":
+                        chars.append("'")
+                        j += 2
+                        continue
+                    j += 1
+                    closed = True
+                    break
+                chars.append(self.s[j])
+                j += 1
+            if not closed:
+                raise self._error()
+            k = j
+            while k < self.n and self.s[k] in " \t\r\n":
+                k += 1
+            if k >= self.n or self.s[k] != "!":
+                raise self._error()
+            name = "".join(chars)
+            if "[" in name or "]" in name or name.casefold() != self.sname_cf:
+                raise self._error()
+            self.pos = k + 1
+            return
+        if ch.isalpha() or ch == "_":
+            save = self.pos
+            word = self._scan_identifier()
+            k = self.pos
+            while k < self.n and self.s[k] in " \t\r\n":
+                k += 1
+            if k < self.n and self.s[k] == "!":
+                if word.casefold() != self.sname_cf:
+                    raise self._error()
+                self.pos = k + 1
+                return
+            self.pos = save
+
+    def _parse_cell_ref(self) -> Tuple[int, int]:
+        self._skip_ws()
+        ref = _parse_same_sheet_cell_ref_at(self.s, self.pos)
+        if ref is None:
+            raise self._error()
+        row, col, end = ref
+        if col != self.col_idx:
+            raise self._error()
+        self.pos = end
+        return row, col
+
+    def _parse_ref_operand(self, *, allow_range: bool = True) -> Set[int]:
+        self._skip_ws()
+        self._consume_sheet_prefix()
+        self._skip_ws()
+        r1, c1 = self._parse_cell_ref()
+        self._skip_ws()
+        if allow_range and self._peek() == ":":
+            self.pos += 1
+            self._skip_ws()
+            r2, c2 = self._parse_cell_ref()
+            if c2 != c1:
+                raise self._error()
+            lo, hi = (r1, r2) if r1 <= r2 else (r2, r1)
+            if hi - lo + 1 > _MAX_SAME_COL_RANGE_ROWS:
+                raise self._error()
+            return set(range(lo, hi + 1))
+        return {r1}
+
+
+def _parse_pure_positive_additive_same_col(
+    ft: str, sname: str, col_idx: int
+) -> Optional[Set[int]]:
+    """解析同表同列纯正向加总公式；不合法/含减法、乘除、常量等一律返回 None。"""
+    if not isinstance(ft, str) or not ft.startswith("="):
+        return None
+    try:
+        return _PositiveAdditiveParser(ft[1:], sname, col_idx).parse()
+    except (_AdditiveParseError, RecursionError):
+        return None
+
+
+def _build_positive_additive_maps(
+    grid_f: Any,
+    is_sparse_f: bool,
+    f_by_row: Dict[int, Dict[int, str]],
+    sname: str,
+    col_idx: int,
+) -> Tuple[Dict[int, Set[int]], Dict[int, List[int]]]:
+    add_children: Dict[int, Set[int]] = {}
+    add_parents: Dict[int, List[int]] = {}
+    if is_sparse_f:
+        for rr, cmap in f_by_row.items():
+            ft = cmap.get(col_idx)
+            if ft is None:
+                continue
+            rows = _parse_pure_positive_additive_same_col(ft, sname, col_idx)
+            if rows is None:
+                continue
+            add_children[rr] = rows
+            for child in rows:
+                add_parents.setdefault(child, []).append(rr)
+    else:
+        for ri, row in enumerate(grid_f, start=1):
+            if col_idx - 1 >= len(row):
+                continue
+            ft = formula_text(row[col_idx - 1])
+            if ft is None:
+                continue
+            rows = _parse_pure_positive_additive_same_col(ft, sname, col_idx)
+            if rows is None:
+                continue
+            add_children[ri] = rows
+            for child in rows:
+                add_parents.setdefault(child, []).append(ri)
+    return add_children, add_parents
+
+
+def _is_strict_nonoverlap_sibling(
+    scan_r: int,
+    r: int,
+    cov_rows: Set[int],
+    add_children: Dict[int, Set[int]],
+    add_parents: Dict[int, List[int]],
+    max_nodes: int = 512,
+) -> bool:
+    """证明 scan_r 是 r 的严格无重叠正向加总父节点的兄弟项（并入 r 必重复汇总）。"""
+    visited: Set[int] = {r}
+    frontier: List[Tuple[int, Set[int], Set[int]]] = [(r, set(cov_rows), {r})]
+    nodes = 0
+    while frontier and nodes < max_nodes:
+        u, covered_below, chain = frontier.pop()
+        nodes += 1
+        for p in add_parents.get(u, ()):
+            if p == r or p in visited:
+                continue
+            children_p = add_children.get(p)
+            if not children_p:
+                continue
+            if not children_p.isdisjoint(covered_below):
+                continue
+            visited.add(p)
+            if (
+                scan_r in children_p
+                and scan_r != u
+                and scan_r not in chain
+                and scan_r != p
+            ):
+                return True
+            frontier.append((p, covered_below | children_p, chain | {p}))
+    return False
+
+
 def scan_delivered_sheets(
     sheetnames: List[str],
     d_grids: Dict[str, List[List[Any]]],
@@ -641,6 +1249,7 @@ def scan_delivered_sheets(
         max_r = max(max_r_d, max_r_f)
         max_c = max(max_c_d, max_c_f)
         row_header_cache: Dict[int, bool] = {}
+        additive_maps_by_col: Dict[int, Tuple[Dict[int, Set[int]], Dict[int, List[int]]]] = {}
 
         f_by_row: Dict[int, Dict[int, str]] = {}
         f_row_max_col: Dict[int, int] = {}
@@ -699,17 +1308,24 @@ def scan_delivered_sheets(
                 # 2. Excel 错误值扫描（先做 O(1) 字符检查，避免无 '#' 公式跑 regex）
                 is_err = False
                 err_txt = ""
+                err_source = ""
                 if isinstance(val_d, str) and "#" in val_d:
                     up_d = val_d.strip().upper()
                     if up_d in ERROR_TOKENS:
                         is_err = True
                         err_txt = up_d
+                        err_source = "cached_value"
                 if not is_err and ft is not None and "#" in ft:
-                    unquoted_e = re.sub(r'"(?:[^"]|"")*"', "", ft) if '"' in ft else ft
+                    unquoted_e = (
+                        EXCEL_FORMULA_QUOTED_RE.sub("", ft)
+                        if ("'" in ft or '"' in ft)
+                        else ft
+                    )
                     m_err = EXCEL_ERR_IN_FORMULA_RE.search(unquoted_e)
                     if m_err:
                         is_err = True
                         err_txt = m_err.group(0).upper()
+                        err_source = "formula_text"
                 if is_err:
                     coord = coord or f"{_col_letter(c)}{r}"
                     if (sname, coord) not in seen_errors:
@@ -722,6 +1338,7 @@ def scan_delivered_sheets(
                                 "cell": coord,
                                 "location": f"{sname}!{coord}",
                                 "errorValue": err_txt,
+                                "errorSource": err_source,
                                 "message": f"{sname}!{coord} 存在 Excel 错误值 {err_txt}",
                             }
                         )
@@ -774,6 +1391,29 @@ def scan_delivered_sheets(
                                     if _is_row_section_break(grid_d, grid_f, scan_r, target_col, max_c, row_header_cache):
                                         break
                                     if _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
+                                        candidate_ft = _get_formula_text_at(
+                                            grid_f, is_sparse_f, f_by_row, scan_r, target_col
+                                        )
+                                        if candidate_ft is not None and _cell_depends_on_same_sheet(
+                                            (scan_r, target_col),
+                                            (r, c),
+                                            sname,
+                                            grid_f,
+                                            is_sparse_f,
+                                            f_by_row,
+                                        ):
+                                            continue
+                                        if c == target_col:
+                                            maps = additive_maps_by_col.get(target_col)
+                                            if maps is None:
+                                                maps = _build_positive_additive_maps(
+                                                    grid_f, is_sparse_f, f_by_row, sname, target_col
+                                                )
+                                                additive_maps_by_col[target_col] = maps
+                                            if _is_strict_nonoverlap_sibling(
+                                                scan_r, r, cov_rows, maps[0], maps[1]
+                                            ):
+                                                continue
                                         missed_rows.append(scan_r)
                             elif r < min_cov_r:
                                 for scan_r in range(max_cov_r + 1, max_r + 1):
@@ -782,6 +1422,29 @@ def scan_delivered_sheets(
                                     if _is_row_section_break(grid_d, grid_f, scan_r, target_col, max_c, row_header_cache):
                                         break
                                     if _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
+                                        candidate_ft = _get_formula_text_at(
+                                            grid_f, is_sparse_f, f_by_row, scan_r, target_col
+                                        )
+                                        if candidate_ft is not None and _cell_depends_on_same_sheet(
+                                            (scan_r, target_col),
+                                            (r, c),
+                                            sname,
+                                            grid_f,
+                                            is_sparse_f,
+                                            f_by_row,
+                                        ):
+                                            break
+                                        if c == target_col:
+                                            maps = additive_maps_by_col.get(target_col)
+                                            if maps is None:
+                                                maps = _build_positive_additive_maps(
+                                                    grid_f, is_sparse_f, f_by_row, sname, target_col
+                                                )
+                                                additive_maps_by_col[target_col] = maps
+                                            if _is_strict_nonoverlap_sibling(
+                                                scan_r, r, cov_rows, maps[0], maps[1]
+                                            ):
+                                                break
                                         missed_rows.append(scan_r)
                                     else:
                                         break
@@ -1108,6 +1771,18 @@ def check_tieout(
 def _recalc_with_excel(del_path: Path) -> Tuple[bool, str]:
     import subprocess
 
+    if _excel_daemon_enabled():
+        try:
+            client = _load_excel_daemon_client()
+            if client is not None:
+                code, payload = client.run_recalc(str(del_path.resolve()), skip_formula_audit=False)
+                if code == 0:
+                    return True, "ok"
+                if code == 1:
+                    return False, _daemon_failure_detail(payload, "recalc")
+        except Exception:
+            pass
+
     if not EXCEL_BATCH_PS1.exists():
         return False, f"找不到重算脚本：{EXCEL_BATCH_PS1}"
     proc = subprocess.run(
@@ -1167,6 +1842,20 @@ def _recalc_batch_with_excel(paths: List[Path], skip_audit: bool = True) -> Tupl
 
     if not paths:
         return True, "ok"
+    if _excel_daemon_enabled():
+        try:
+            client = _load_excel_daemon_client()
+            if client is not None:
+                code, payload = client.run_recalc_batch_paths(
+                    [p.resolve() for p in paths],
+                    skip_formula_audit=skip_audit,
+                )
+                if code == 0:
+                    return True, "ok"
+                if code == 1:
+                    return False, _daemon_failure_detail(payload, "recalc-batch")
+        except Exception:
+            pass
     if not EXCEL_BATCH_PS1.exists():
         return False, f"找不到重算脚本：{EXCEL_BATCH_PS1}"
     import tempfile
@@ -1695,6 +2384,14 @@ def _try_giant_pipeline(
                 close_fn()
 
 
+def _record_recalc(checks, failures, path, ok, detail):
+    """A requested recalc is required evidence, even when cached values look valid."""
+    checks["recalc"] = {"checked": True, "passed": ok, "detail": detail}
+    if not ok:
+        failures.append({"type": "recalc_failed", "location": str(path),
+                         "message": f"Excel 重算未确认成功：{detail}"})
+
+
 def verify_one(
     delivered: str,
     template: Optional[str] = None,
@@ -1732,18 +2429,29 @@ def verify_one(
 
     if recalc:
         ok_rec, msg_rec = _recalc_with_excel(del_path)
-        checks["recalc"] = {"checked": True, "passed": ok_rec, "detail": msg_rec}
-        if not ok_rec:
-            warnings.append({"type": "recalc_warning", "location": str(del_path), "message": f"Excel 重算提示：{msg_rec}"})
+        _record_recalc(checks, failures, del_path, ok_rec, msg_rec)
 
     cutoff_date: Optional[datetime.date] = datetime.date.fromisoformat(str(cutoff).strip()) if cutoff else None
+
+    # 模板 SHA-256 只计算一次，缓存文件定位与模板公式解析共用同一摘要，避免同一文件重复哈希
+    tpl_cache_enabled = (
+        (cache_dir if cache_dir is not None else _default_fp_cache_dir()) is not None
+    )
+    tpl_sha: Optional[str] = None
+    if tpl_path and tpl_cache_enabled:
+        try:
+            tpl_sha = _file_sha256(tpl_path)
+        except Exception:
+            tpl_sha = None
 
     # 交付文件与模板是同一物理文件且无模板缓存时，交付公式即模板公式，省去冷路径再读一次模板
     skip_template_load = False
     if tpl_path:
         try:
             if os.path.samefile(del_path, tpl_path):
-                tpl_cache_file_probe = _template_cache_file(tpl_path, cache_dir)
+                tpl_cache_file_probe = _template_cache_file(
+                    tpl_path, cache_dir, template_sha=tpl_sha
+                )
                 if tpl_cache_file_probe is None or not tpl_cache_file_probe.exists():
                     skip_template_load = True
         except Exception:
@@ -1754,13 +2462,19 @@ def verify_one(
     tpl_preload_box: List[Tuple[List[str], Dict[str, List[Any]], bool]] = []
     if tpl_path and not skip_template_load:
         try:
-            tpl_cache_file = _template_cache_file(tpl_path, cache_dir)
+            tpl_cache_file = _template_cache_file(
+                tpl_path, cache_dir, template_sha=tpl_sha
+            )
         except Exception:
             tpl_cache_file = None
         if tpl_cache_file is not None and tpl_cache_file.exists():
             def _preload_tpl() -> None:
                 try:
-                    tpl_preload_box.append(_load_template_formulas_map(tpl_path, cache_dir=cache_dir))
+                    tpl_preload_box.append(
+                        _load_template_formulas_map(
+                            tpl_path, cache_dir=cache_dir, template_sha=tpl_sha
+                        )
+                    )
                 except Exception:
                     pass
 
@@ -1806,7 +2520,14 @@ def verify_one(
             }
         else:
             checks["formulaPreservation"] = check_template_preservation(
-                tpl_path, sheetnames, del_f_grids, failures, warnings, cache_dir=cache_dir, preloaded=tpl_preloaded
+                tpl_path,
+                sheetnames,
+                del_f_grids,
+                failures,
+                warnings,
+                cache_dir=cache_dir,
+                preloaded=tpl_preloaded,
+                template_sha=tpl_sha,
             )
     else:
         checks["formulaPreservation"] = {"checked": False, "passed": True, "templateFormulaCount": 0, "failureCount": 0}
@@ -1863,130 +2584,172 @@ def run_verify(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
 
+def _verify_batch_error_result(delivered: Any, template: Any, exc: Exception) -> Dict[str, Any]:
+    """verify-batch 单 job 异常隔离：返回与正常结果同形的失败对象，不阻断其余文件。"""
+    msg = str(exc)
+    return {
+        "delivered": str(delivered) if delivered is not None else "",
+        "template": str(template) if template else None,
+        "passed": False,
+        "exitCode": 1,
+        "error": msg,
+        "checks": {},
+        "failures": [{"type": "verify_error", "message": msg}],
+        "warnings": [],
+    }
+
+
+def _verify_batch_one(
+    delivered: str,
+    template: Optional[str] = None,
+    stale_years: Optional[List[int]] = None,
+    cutoff: Optional[str] = None,
+    tieout: Optional[str] = None,
+    allow_placeholders: bool = False,
+    cache_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """verify-batch 的单文件入口：缺失路径或读取异常都隔离为 verify_error。"""
+    try:
+        if not Path(delivered).exists():
+            raise FileNotFoundError(f"交付文件不存在：{delivered}")
+        return verify_one(
+            delivered=delivered,
+            template=template,
+            stale_years=stale_years,
+            cutoff=cutoff,
+            tieout=tieout,
+            allow_placeholders=bool(allow_placeholders),
+            recalc=False,
+            cache_dir=cache_dir,
+        )
+    except Exception as exc:
+        return _verify_batch_error_result(delivered, template, exc)
+
+
 def _verify_job_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     """verify-batch 的进程池入口：单文件串行验收（禁用内部多进程，避免嵌套开池）。"""
     xf = _get_xlsx_fast()
     if xf is not None and hasattr(xf, "set_mp_disabled"):
         xf.set_mp_disabled(True)
-    cache_dir = job.get("cache_dir")
-    return verify_one(
-        delivered=job["delivered"],
-        template=job.get("template"),
-        stale_years=job.get("stale_years") or [],
-        cutoff=job.get("cutoff"),
-        tieout=job.get("tieout"),
-        allow_placeholders=bool(job.get("allow_placeholders", False)),
-        recalc=False,
-        cache_dir=Path(cache_dir) if cache_dir else None,
-    )
+    return _verify_batch_one(**job)
 
 
-def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
-    import concurrent.futures
-
-    t0 = time.perf_counter()
-    jobs: List[Dict[str, Any]] = []
-    default_stale = _parse_stale_years(args.stale_year)
-
+def _load_verify_jobs(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Validate before opening Excel. Resolve CLI defaults once for all executors."""
+    if bool(args.manifest) == bool(args.dir):
+        raise ValueError("verify-batch 需要且仅可指定一个 --dir 或 --manifest")
     if args.manifest:
-        import json
-
         raw = json.loads(Path(args.manifest).read_text(encoding="utf-8-sig"))
-        for item in raw if isinstance(raw, list) else raw.get("jobs", []):
-            jobs.append(
-                {
-                    "delivered": item["delivered"],
-                    "template": item.get("template"),
-                    "stale_years": item.get("staleYears", default_stale),
-                    "cutoff": item.get("cutoff", args.cutoff),
-                    "tieout": item.get("tieout", args.tieout),
-                    "allow_placeholders": bool(item.get("allowPlaceholders", args.allow_placeholders)),
-                }
-            )
-    elif args.dir:
+        items = raw.get("jobs") if isinstance(raw, dict) else raw
+    else:
         folder = Path(args.dir)
         if not folder.is_dir():
             raise FileNotFoundError(f"找不到目录：{folder}")
-        for fp in sorted(folder.iterdir()):
-            if fp.is_file() and fp.suffix.lower() in (".xlsx", ".xlsm") and not fp.name.startswith("~$"):
-                jobs.append(
-                    {
-                        "delivered": str(fp),
-                        "template": None,
-                        "stale_years": default_stale,
-                        "cutoff": args.cutoff,
-                        "tieout": args.tieout,
-                        "allow_placeholders": bool(args.allow_placeholders),
-                    }
-                )
-    else:
-        raise ValueError("verify-batch 需要指定 --dir 或 --manifest")
+        items = [{"delivered": str(fp)} for fp in sorted(folder.iterdir())
+                 if fp.is_file() and fp.suffix.lower() in (".xlsx", ".xlsm")
+                 and not fp.name.startswith("~$")]
+    if not isinstance(items, list) or not items:
+        raise ValueError("verify-batch 没有待审核文件，jobs 必须是非空数组")
 
-    workers = max(1, min(int(args.max_workers or 4), max(1, len(jobs))))
-    cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", None) else None
+    jobs = []
+    default_years = _parse_stale_years(args.stale_year)
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"jobs[{index}] 必须是对象")
+        for key in ("delivered", "template", "cacheDir", "tieout", "cutoff"):
+            value = item.get(key)
+            if value is None and key != "delivered":
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"jobs[{index}].{key} 必须是非空字符串")
+        allow = item.get("allowPlaceholders", args.allow_placeholders)
+        if not isinstance(allow, bool):
+            raise ValueError(f"jobs[{index}].allowPlaceholders 必须是布尔值")
+        years = item.get("staleYears", default_years)
+        if not isinstance(years, list):
+            raise ValueError(f"jobs[{index}].staleYears 必须是数组")
+        cache = item.get("cacheDir") or getattr(args, "cache_dir", None)
+        jobs.append({
+            "delivered": item["delivered"], "template": item.get("template"),
+            "stale_years": _parse_stale_years(years),
+            "cutoff": item.get("cutoff", args.cutoff), "tieout": item.get("tieout", args.tieout),
+            "allow_placeholders": allow, "cache_dir": Path(cache) if cache else None,
+        })
+    return jobs
 
-    batch_recalc_info: Optional[Dict[str, Any]] = None
-    if bool(getattr(args, "recalc", False)) and jobs:
-        recalc_targets = [Path(j["delivered"]) for j in jobs if Path(j["delivered"]).exists()]
-        ok_rec, msg_rec = _recalc_batch_with_excel(recalc_targets)
-        batch_recalc_info = {"checked": True, "passed": ok_rec, "count": len(recalc_targets), "detail": msg_rec}
 
-    def _run_item(j: Dict[str, Any]) -> Dict[str, Any]:
-        return verify_one(
-            delivered=j["delivered"],
-            template=j["template"],
-            stale_years=j["stale_years"],
-            cutoff=j["cutoff"],
-            tieout=j["tieout"],
-            allow_placeholders=j["allow_placeholders"],
-            recalc=False,
-            cache_dir=cache_dir,
-        )
+def _run_verify_jobs(jobs, workers):
+    import concurrent.futures
 
-    results: List[Dict[str, Any]] = []
-    if len(jobs) <= 1 or workers == 1:
-        results = [_run_item(j) for j in jobs]
-    else:
-        total_delivered_bytes = 0
-        for j in jobs:
+    def run(job):
+        return _verify_batch_one(**job)
+
+    if workers == 1:
+        return [run(job) for job in jobs]
+    mode = (os.environ.get("AUDIT_VERIFY_BATCH_MODE") or "auto").strip().lower()
+    if mode == "auto":
+        size = 0
+        for job in jobs:
             try:
-                total_delivered_bytes += Path(j["delivered"]).stat().st_size
+                size += Path(job["delivered"]).stat().st_size
             except OSError:
-                pass
-        mode = (os.environ.get("AUDIT_VERIFY_BATCH_MODE") or "auto").strip().lower()
-        # 大批量优先多进程（解析循环受 GIL 限制）；小批量用线程，省去 Windows spawn 启动开销
-        use_process = mode == "process" or (
-            mode == "auto" and total_delivered_bytes >= 3 * 1024 * 1024
-        )
-        if use_process:
-            worker_jobs: List[Dict[str, Any]] = []
-            for j in jobs:
-                wj = dict(j)
-                wj["cache_dir"] = str(cache_dir) if cache_dir else None
-                worker_jobs.append(wj)
-            try:
-                with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
-                    results = list(ex.map(_verify_job_worker, worker_jobs))
-            except Exception:
-                results = []
-        if not results:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                results = list(ex.map(_run_item, jobs))
+                continue
+            if size >= 3 * 1024 * 1024:
+                mode = "process"
+                break
+    if mode == "process":
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(_verify_job_worker, jobs))
+        except Exception:
+            # Preserve the threaded fallback on hosts without a usable process pool.
+            pass
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(run, jobs))
+
+
+def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    jobs = _load_verify_jobs(args)
+    workers = max(1, min(int(args.max_workers or 4), len(jobs)))
+    batch_recalc_info = None
+    if getattr(args, "recalc", False):
+        targets = list(dict.fromkeys(Path(j["delivered"]).resolve() for j in jobs
+                                     if Path(j["delivered"]).is_file()))
+        ok, detail = _recalc_batch_with_excel(targets)
+        batch_recalc_info = {"checked": True, "passed": ok, "count": len(targets), "detail": detail}
+
+    results = _run_verify_jobs(jobs, workers)
+    if batch_recalc_info is not None:
+        # Excel returns only a group verdict. Never certify a stale cache as a success.
+        for result in results:
+            if any(f["type"] in ("verify_error", "file_missing") for f in result["failures"]):
+                continue
+            _record_recalc(result["checks"], result["failures"], result["delivered"], ok, detail)
+            if not ok:
+                result["passed"] = False
 
     passed_cnt = sum(1 for r in results if r["passed"])
     failed_cnt = len(results) - passed_cnt
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
-    compact_results = [
-        {
-            "delivered": r["delivered"],
-            "passed": r["passed"],
-            "failureCount": len(r["failures"]),
-            "warningCount": len(r["warnings"]),
-            "failures": r["failures"][:10],
-        }
-        for r in results
-    ]
+    if getattr(args, "full_results", False):
+        output_results: List[Dict[str, Any]] = []
+        for r in results:
+            entry = dict(r)
+            entry["exitCode"] = 0 if r.get("passed") else 1
+            output_results.append(entry)
+    else:
+        output_results = [
+            {
+                "delivered": r["delivered"],
+                "passed": r["passed"],
+                "failureCount": len(r["failures"]),
+                "warningCount": len(r["warnings"]),
+                "failures": r["failures"][:10],
+            }
+            for r in results
+        ]
     out_payload: Dict[str, Any] = {
         "passed": failed_cnt == 0,
         "command": "verify-batch",
@@ -1994,7 +2757,7 @@ def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
         "passedCount": passed_cnt,
         "failedCount": failed_cnt,
         "elapsedMs": elapsed_ms,
-        "results": compact_results,
+        "results": output_results,
     }
     if batch_recalc_info is not None:
         out_payload["recalcBatch"] = batch_recalc_info
@@ -2027,6 +2790,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--recalc", action="store_true", help="批验收前在单个 Excel COM 会话内统一重算全部工作簿")
     p_bat.add_argument("--max-workers", type=int, default=4, help="并发数（默认 4；大批量自动用多进程，小批量用线程）")
     p_bat.add_argument("--cache-dir", help="模板指纹缓存目录（可选）")
+    p_bat.add_argument("--full-results", action="store_true", help="返回每个 job 的完整验证明细（含 checks/failures/warnings 与 exitCode）")
     return parser
 
 

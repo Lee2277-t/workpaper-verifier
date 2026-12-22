@@ -81,7 +81,11 @@ python audit_verify.py verify-batch `
   --cache-dir ".\cache"
 ```
 
-`--dir` 会自动扫描目录里的 `.xlsx` / `.xlsm`；也可以用 `--manifest` 传入 JSON 清单。批量结果里的每个文件仍是标准结果对象。大批量会自动切多进程，小批量用线程；`--recalc` 会在同一个 Excel 会话里统一重算。
+批量验收使用 `--dir` 或 `--manifest`，二选一。目录模式扫描 `.xlsx` 和 `.xlsm`，跳过 Excel 临时文件。清单可用非空数组或 `{"jobs":[{"delivered":"out.xlsx","template":"source.xlsx","allowPlaceholders":false}]}`。请使用实际 JSON 布尔值和年份数组。空目录、空清单、缺少文件路径或字符串形式的布尔开关会在重算前报错。
+
+默认返回摘要。快速填写调用 `--full-results` 获取逐项完整报告。串行、线程和进程模式均保持任务顺序，正常报告返回交付文件与模板的解析路径。批次退出码 1 时仍需逐条查看 `passed`、`exitCode` 与 `failures`。
+
+**显式要求重算时，必须取得重算成功证据。** 单件和批量的 `--recalc` 失败都会报告 `recalc_failed`。批量重算以解析路径去重，同一工作簿可按多套规则分别审核。当前 Excel 接口仅提供整批重算结论，若重算失败，无法确认重算成功的工作簿一律不放行。文件不存在等异常保留各自的 `verify_error`。未传 `--recalc` 时按现有缓存验收。
 
 ### 勾稽核平 JSON
 
@@ -180,6 +184,9 @@ python -m unittest discover -s tests -p "test_*.py"
 audit_verify.py      验收入口（verify / verify-batch）
 xlsx_fast.py         读取与解析引擎（calamine + lxml）
 excel_batch.ps1      Windows Excel COM 重算辅助（仅 --recalc 需要）
+excel_com_common.ps1 Excel COM 共用函数，和批量重算脚本一起保留
+excel_daemon.ps1     可选的常驻 Excel COM 服务
+excel_daemon_client.py  常驻服务客户端（WORKPAPER_EXCEL_DAEMON=1 时启用）
 requirements.txt     运行与测试依赖
 tests/               合成夹具回归测试
 ```
