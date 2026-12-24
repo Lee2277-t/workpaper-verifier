@@ -1,7 +1,11 @@
 # Workpaper Verifier · 底稿验收门禁
 
+**中文** · [English](README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Lee2277-t/workpaper-verifier?label=release)](https://github.com/Lee2277-t/workpaper-verifier/releases/latest)
+
+![Workpaper Verifier architecture](assets/workflow.svg)
 
 本地离线检查 Excel 审计工作底稿（`.xlsx` / `.xlsm`）的命令行工具。交付前一次性扫描公式保真、宏是否还在、Excel 错误值、`SUM` 区间截断、模板占位符、硬编码旧年份、空白区未来日期，以及可选的勾稽核平。
 
