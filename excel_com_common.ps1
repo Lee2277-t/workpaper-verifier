@@ -274,8 +274,18 @@ function Invoke-SheetPlan($sheet, $plan, [string]$sheetName, $notes) {
     $textOps = [System.Collections.Generic.List[object]]::new()
     $perCellOps = [System.Collections.Generic.List[object]]::new()
 
+    $minDate = $null
     foreach ($op in $ops) {
         if ($op.IsDate) {
+            # Read the workbook epoch once for both individual and rectangular writes.
+            if ($null -eq $minDate) {
+                $minDate = [datetime]::new(1900, 3, 1)
+                $dateOffset = 0
+                if ($sheet.Parent.Date1904) {
+                    $minDate = [datetime]::new(1904, 1, 1)
+                    $dateOffset = $minDate.ToOADate()
+                }
+            }
             $dateText = [string]$op.Write.value
             try {
                 $dt = [datetime]::ParseExact(
@@ -286,23 +296,15 @@ function Invoke-SheetPlan($sheet, $plan, [string]$sheetName, $notes) {
             } catch {
                 throw ('date: true 仅接受真实存在的 yyyy-MM-dd 日期：' + $dateText)
             }
-            $minDate = [datetime]::ParseExact(
-                '1900-03-01',
-                'yyyy-MM-dd',
-                [Globalization.CultureInfo]::InvariantCulture
-            )
-            $maxDate = [datetime]::ParseExact(
-                '9999-12-31',
-                'yyyy-MM-dd',
-                [Globalization.CultureInfo]::InvariantCulture
-            )
-            if ($dt -lt $minDate -or $dt -gt $maxDate) {
-                throw ('date: true 日期超出 Excel 安全可写范围（1900-03-01 至 9999-12-31）：' + $dateText)
+            if ($dt -lt $minDate) {
+                throw ('date: true 日期超出 Excel 安全可写范围（' + $minDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) + ' 至 9999-12-31）：' + $dateText)
             }
-            $op.DateSerial = [double]$dt.ToOADate()
+            $op.DateSerial = $dt.ToOADate() - $dateOffset
         }
-        if ($op.ForcePerCell -or $op.HasFormula -or $op.HasNote -or $op.HasPrev -or $op.IsMerged -or $op.IsDate) {
+        if ($op.ForcePerCell -or $op.HasFormula -or $op.HasNote -or $op.HasPrev -or $op.IsMerged) {
             $perCellOps.Add($op)
+        } elseif ($op.IsDate) {
+            $numericOps.Add($op)
         } elseif ($op.IsText) {
             $txt = [string]$op.Write.value
             if ($txt.Length -le 250) { $textOps.Add($op) } else { $perCellOps.Add($op) }
@@ -326,11 +328,13 @@ function Invoke-SheetPlan($sheet, $plan, [string]$sheetName, $notes) {
         for ($ri = 0; $ri -lt $h; $ri++) {
             $rowOps = $blk.Rows[$ri]
             for ($ci = 0; $ci -lt $w; $ci++) {
-                $wItem = $rowOps[$ci].Write
+                $op = $rowOps[$ci]
                 if ($blk.IsText) {
-                    $arr[$ri, $ci] = "'" + [string]$wItem.value
+                    $arr[$ri, $ci] = "'" + [string]$op.Write.value
+                } elseif ($op.IsDate) {
+                    $arr[$ri, $ci] = [double]$op.DateSerial
                 } else {
-                    $arr[$ri, $ci] = [double]$wItem.value
+                    $arr[$ri, $ci] = [double]$op.Write.value
                 }
             }
         }
@@ -364,8 +368,11 @@ function Get-WorkbookFormulaAudit($book) {
         $fRange = $null
         try { $fRange = $ws.Cells.SpecialCells(-4123) } catch { $fRange = $null }
         if ($null -ne $fRange) {
-            foreach ($area in $fRange.Areas) {
-                try { $formulaCount += [long]$area.CountLarge } catch { $formulaCount += [long]$area.Count }
+            # CountLarge counts the entire multi-area range in one COM call.
+            try { $formulaCount += [long]$fRange.CountLarge } catch {
+                foreach ($area in $fRange.Areas) {
+                    try { $formulaCount += [long]$area.CountLarge } catch { $formulaCount += [long]$area.Count }
+                }
             }
         }
         $errRange = $null

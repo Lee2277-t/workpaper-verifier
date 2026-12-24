@@ -333,15 +333,17 @@ def start_daemon(
             creationflags=flags,
         )
 
+    # Windows PowerShell 5.1 may exit 0 without executing a detached script.
+    primary, fallback = DETACHED_FLAGS, HIDDEN_FLAGS
+    if Path(command[0]).name.lower() in ("powershell", "powershell.exe"):
+        primary, fallback = HIDDEN_FLAGS, DETACHED_FLAGS
     try:
-        # 首选 DETACHED_PROCESS：不继承父命令 stdout/stderr 句柄，父命令立即返回。
-        proc = spawn(DETACHED_FLAGS)
+        proc = spawn(primary)
     except Exception as exc:
         return failure(f"无法启动 Excel 守护进程：{exc}")
 
     deadline = time.monotonic() + max(0.5, float(wait_timeout))
     last_error = ""
-    using_hidden_fallback = False
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         resp = _safe_ping(name, timeout=min(0.5, max(0.1, remaining)))
@@ -363,12 +365,10 @@ def start_daemon(
             }
         rc = proc.poll()
         if rc is not None:
-            if not using_hidden_fallback and rc == 0:
-                # Windows PowerShell 5.1 在 DETACHED_PROCESS 下会立即以 0 退出而
-                # 不执行脚本；回退到同样隐藏、独立进程组且不继承父句柄的启动方式。
+            if fallback is not None and rc == 0:
                 try:
-                    proc = spawn(HIDDEN_FLAGS)
-                    using_hidden_fallback = True
+                    proc = spawn(fallback)
+                    fallback = None
                     continue
                 except Exception as exc:
                     last_error = f"无法启动 Excel 守护进程：{exc}"

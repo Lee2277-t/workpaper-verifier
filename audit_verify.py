@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -322,12 +323,14 @@ def _template_cache_file(
 
 
 def _load_template_formulas_map(
-    tpl_path: Path,
+    tpl_path: Path | BytesIO,
     cache_dir: Optional[Path] = None,
     template_sha: Optional[str] = None,
 ) -> Tuple[List[str], Dict[str, List[Any]], bool]:
     """返回 (sheetnames, { sheet: [(row1, col1, formula), ...] }, used_cache)。"""
-    cfile = _template_cache_file(tpl_path, cache_dir, template_sha=template_sha)
+    cfile = None if isinstance(tpl_path, BytesIO) else _template_cache_file(
+        tpl_path, cache_dir, template_sha=template_sha
+    )
     if cfile is not None and cfile.exists():
         try:
             orj = _get_orjson()
@@ -373,6 +376,45 @@ def _load_template_formulas_map(
                     items.append((r_idx + 1, c_idx + 1, ft))
         fmap[sn] = items
     return names, fmap, False
+
+
+class _BatchTemplates:
+    """Share cold formula maps only within a serial or threaded batch."""
+
+    snapshot_limit = 16 * 1024 * 1024
+
+    def __init__(self):
+        self.remaining = 32 * 1024 * 1024
+        self.maps = {}
+        self.locks = {}
+        self.guard = threading.Lock()
+
+    def snapshot(self, path):
+        if path.suffix.lower() not in (".xlsx", ".xlsm") or path.stat().st_size > self.snapshot_limit:
+            return None
+        with path.open("rb") as fh:
+            content = fh.read(self.snapshot_limit + 1)
+        return content if len(content) <= self.snapshot_limit else None
+
+    def load(self, digest, content):
+        # Different templates can parse concurrently. A failed parse is never cached.
+        with self.guard:
+            lock = self.locks.setdefault(digest, threading.Lock())
+        with lock:
+            with self.guard:
+                cached = self.maps.get(digest)
+            if cached is not None:
+                return cached
+            parsed = _load_template_formulas_map(BytesIO(content))
+            names, formulas, _ = parsed
+            size = 512 + sum(256 + sys.getsizeof(name) for name in names)
+            for items in formulas.values():
+                size += sys.getsizeof(items) + sum(144 + sys.getsizeof(f) for _, _, f in items)
+            with self.guard:
+                if size <= self.remaining:
+                    self.maps[digest] = parsed
+                    self.remaining -= size
+            return parsed
 
 
 def check_template_preservation(
@@ -530,6 +572,252 @@ def _row_header_break(
     return False
 
 
+_DASH_PLACEHOLDER_RE = re.compile(r"^[-—–－]+$")
+_SINGLE_COL_RANGE_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+):\$?([A-Za-z]{1,3})\$?(\d+)$")
+_MEMO_OR_NEW_SECTION_RE = re.compile(r"^(?:其中|加|减)[：:]")
+_CHINESE_NUM_HEADING_RE = re.compile(r"^([一二三四五六七八九十]+)、")
+_RECON_LABEL_RE = re.compile(r"^(?:与.+核对|.+与.+核对|核对差异|勾稽核对)$")
+
+
+def _row_label_texts(grid_d: List[List[Any]], grid_f: Any, r: int) -> List[str]:
+    texts: List[str] = []
+    rd = grid_d[r - 1] if 1 <= r <= len(grid_d) else []
+    for c in (1, 2):
+        val = rd[c - 1] if c - 1 < len(rd) else None
+        if val is None and isinstance(grid_f, dict):
+            val = grid_f.get((r, c))
+        if isinstance(val, str):
+            s = val.strip()
+            if s.startswith("="):
+                continue
+            if s:
+                texts.append(s)
+    return texts
+
+
+def _is_semantic_section_break(
+    grid_d: List[List[Any]],
+    grid_f: Any,
+    summary_r: int,
+    scan_r: int,
+    max_cov_r: int,
+) -> bool:
+    """Break only on provably distinct accounting boundaries:
+    1) Explicit reconciliation rows (e.g. '与披露1核对', '成本与明细表核对', '核对差异');
+    2) Chinese numeral top-level heading transition (e.g. '一、...' stops at '二、...');
+    3) Explicit '其中：'/'加：'/'减：' memo or new P&L section immediately after a covered row.
+    """
+    scan_labels = _row_label_texts(grid_d, grid_f, scan_r)
+    if not scan_labels:
+        return False
+    for lbl in scan_labels:
+        if _RECON_LABEL_RE.fullmatch(lbl):
+            return True
+    sum_labels = _row_label_texts(grid_d, grid_f, summary_r)
+    sum_nums = {
+        m.group(1)
+        for lbl in sum_labels
+        for m in (_CHINESE_NUM_HEADING_RE.match(lbl),)
+        if m
+    }
+    if sum_nums:
+        for lbl in scan_labels:
+            m = _CHINESE_NUM_HEADING_RE.match(lbl)
+            if m and m.group(1) not in sum_nums:
+                return True
+    if scan_r == max_cov_r + 1:
+        for lbl in scan_labels:
+            if _MEMO_OR_NEW_SECTION_RE.match(lbl):
+                return True
+    return False
+
+
+_RECON_SUM_CHECK_RE = re.compile(
+    r"""(?i)^=\s*IF\s*\([^,<>!=]+\s*(?:>=|<=|=|<>)\s*(?:ROUND\s*\(\s*)?SUM\s*\(""",
+)
+_RECON_ZERO_DIFF_RE = re.compile(
+    r"""(?i)^=\s*IF\s*\(([^,]+)=\s*0\s*,\s*(?:TRUE|"G"|"S"|"∧"|"OK")""",
+)
+
+
+def _is_reconciliation_sum_formula(ft: str) -> bool:
+    """Return True iff ft is an explicit IF(lhs cmp SUM(...), ...) check formula
+    rather than a vertical subtotal (e.g. FF 披露2!B21 social-insurance check)."""
+    return bool(ft and _RECON_SUM_CHECK_RE.match(ft.strip()))
+
+
+def _is_reconciled_control_row(
+    scan_r: int,
+    summary_r: int,
+    col: int,
+    sname: str,
+    grid_f: Any,
+    is_sparse_f: bool,
+    f_by_row: Dict[int, Dict[int, str]],
+) -> bool:
+    """Return True iff scan_r is a cross-sheet control formula and the row right
+    below it is an IF(lhs=0, TRUE/'G'/...) check subtracting summary_r from scan_r."""
+    cand_ft = _get_formula_text_at(grid_f, is_sparse_f, f_by_row, scan_r, col)
+    if not cand_ft or "!" not in cand_ft:
+        return False
+    check_ft = _get_formula_text_at(grid_f, is_sparse_f, f_by_row, scan_r + 1, col)
+    if not check_ft:
+        return False
+    m = _RECON_ZERO_DIFF_RE.match(check_ft.strip())
+    if not m:
+        return False
+    cond = m.group(1)
+    if "-" not in cond:
+        return False
+    singles, _ = _extract_same_sheet_static_refs("=" + cond, sname)
+    ref_set = set(singles)
+    return (scan_r, col) in ref_set and (summary_r, col) in ref_set
+
+
+def _is_covered_by_child_sum(
+    scan_r: int,
+    cov_rows: Set[int],
+    add_children: Dict[int, Set[int]],
+    max_nodes: int = 512,
+) -> bool:
+    """Return True iff scan_r is already transitively included as a pure positive
+    addend inside one of cov_rows (including scan_r would provably double-count)."""
+    visited: Set[int] = set()
+    stack: List[int] = [u for u in cov_rows if u in add_children]
+    nodes = 0
+    while stack and nodes < max_nodes:
+        u = stack.pop()
+        if u in visited:
+            continue
+        visited.add(u)
+        nodes += 1
+        children = add_children.get(u)
+        if not children:
+            continue
+        if scan_r in children:
+            return True
+        for ch in children:
+            if ch not in visited and ch in add_children:
+                stack.append(ch)
+    return False
+
+
+def _is_explicit_plus_term_in_covered(
+    scan_r: int,
+    target_col: int,
+    cov_rows: Set[int],
+    sname: str,
+    grid_f: Any,
+    is_sparse_f: bool,
+    f_by_row: Dict[int, Dict[int, str]],
+) -> bool:
+    """Return True iff some row in cov_rows is a pure top-level '+' chain
+    (no top-level '-', '*', '/') containing an exact single-cell ref to (scan_r, target_col)."""
+    col_let = get_column_letter(target_col).upper()
+    target_re = re.compile(rf"^\$?{re.escape(col_let)}\$?{scan_r}$", re.IGNORECASE)
+    for u in cov_rows:
+        ft = _get_formula_text_at(grid_f, is_sparse_f, f_by_row, u, target_col)
+        if not ft or not ft.startswith("="):
+            continue
+        body = ft[1:].strip()
+        terms: List[str] = []
+        depth = 0
+        in_quote = False
+        start = 0
+        invalid = False
+        for idx, ch in enumerate(body):
+            if ch == '"':
+                in_quote = not in_quote
+            elif not in_quote:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        invalid = True
+                        break
+                elif depth == 0:
+                    if ch == "+":
+                        terms.append(body[start:idx].strip())
+                        start = idx + 1
+                    elif ch in "-*/":
+                        invalid = True
+                        break
+        if invalid or depth != 0:
+            continue
+        terms.append(body[start:].strip())
+        if len(terms) < 2:
+            continue
+        for term in terms:
+            if target_re.fullmatch(term):
+                return True
+    return False
+
+
+def _split_top_level_args(body: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    in_quote = False
+    start = 0
+    for idx, ch in enumerate(body):
+        if ch == '"':
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(body[start:idx].strip())
+                start = idx + 1
+    parts.append(body[start:].strip())
+    return parts
+
+
+def _is_sumif_subset_of_covered(ft: str, target_col: int, cov_rows: Set[int]) -> bool:
+    """Return True iff ft is a pure SUMIF/SUMIFS whose same-sheet sum_range
+    is a strict same-column subset of cov_rows (provably derived subtotal)."""
+    if not ft or not cov_rows:
+        return False
+    expr = ft.strip()
+    if expr.startswith("="):
+        expr = expr[1:].strip()
+    # Unwrap at most one outer ROUND(inner, digits)
+    m_round = re.fullmatch(r"(?i)ROUND\((.*)\)", expr)
+    if m_round:
+        r_args = _split_top_level_args(m_round.group(1))
+        if len(r_args) != 2:
+            return False
+        expr = r_args[0].strip()
+    m_fn = re.fullmatch(r"(?i)(SUMIF|SUMIFS)\((.*)\)", expr)
+    if not m_fn:
+        return False
+    fn = m_fn.group(1).upper()
+    args = _split_top_level_args(m_fn.group(2))
+    if fn == "SUMIF":
+        if len(args) == 3:
+            sum_arg = args[2]
+        elif len(args) == 2:
+            sum_arg = args[0]
+        else:
+            return False
+    else:
+        if len(args) < 3 or len(args) % 2 == 0:
+            return False
+        sum_arg = args[0]
+    if "!" in sum_arg:
+        return False
+    rm = _SINGLE_COL_RANGE_RE.fullmatch(sum_arg.strip())
+    if not rm:
+        return False
+    c1 = _col_letter_to_idx_fast(rm.group(1).upper())
+    c2 = _col_letter_to_idx_fast(rm.group(3).upper())
+    if c1 != target_col or c2 != target_col:
+        return False
+    lo_r, hi_r = min(int(rm.group(2)), int(rm.group(4))), max(int(rm.group(2)), int(rm.group(4)))
+    return all(rr in cov_rows for rr in range(lo_r, hi_r + 1))
+
+
 def _is_row_section_break(
     grid_d: List[List[Any]],
     grid_f: List[List[Any]],
@@ -562,7 +850,9 @@ def _is_row_section_break(
     row_d = grid_d[r - 1] if 1 <= r <= len(grid_d) else []
     row_d_len = len(row_d)
     t_val = row_d[target_col - 1] if 1 <= target_col <= row_d_len else None
-    if isinstance(t_val, str) and t_val.strip() and parse_decimal_exact(t_val) is None:
+    if isinstance(t_val, str) and t_val.strip() and (
+        _DASH_PLACEHOLDER_RE.fullmatch(t_val.strip()) or parse_decimal_exact(t_val) is None
+    ):
         if ft is None:
             return True
     return False
@@ -585,8 +875,10 @@ def _has_numeric_or_detail_formula(grid_d: List[List[Any]], grid_f: List[List[An
         return False
     if isinstance(val, (int, float, Decimal)):
         return True
-    if isinstance(val, str) and val.strip() and parse_decimal_exact(val) is not None:
-        return True
+    if isinstance(val, str):
+        s = val.strip()
+        if s and not _DASH_PLACEHOLDER_RE.fullmatch(s) and parse_decimal_exact(s) is not None:
+            return True
     return False
 
 
@@ -1011,7 +1303,7 @@ class _PositiveAdditiveParser:
             count += 1
             self._skip_ws()
             ch = self._peek()
-            if ch == ",":
+            if ch in (",", "+"):
                 self.pos += 1
                 continue
             if ch == ")":
@@ -1248,6 +1540,11 @@ def scan_delivered_sheets(
         max_r_f, max_c_f = _grid_dims(grid_f)
         max_r = max(max_r_d, max_r_f)
         max_c = max(max_c_d, max_c_f)
+        eq_depreciation = (
+            sname == "固定资产折旧测算表（1）"
+            and _grid_val(grid_d, 5, 2) == "资产名称"
+            and _grid_val(grid_d, 5, 5) == "审定原值"
+        )
         row_header_cache: Dict[int, bool] = {}
         additive_maps_by_col: Dict[int, Tuple[Dict[int, Set[int]], Dict[int, List[int]]]] = {}
 
@@ -1344,7 +1641,7 @@ def scan_delivered_sheets(
                         )
 
                 # 3. SUM / SUBTOTAL 截断检查（FAIL-011；聚合多参数 SUM 同一列全部覆盖行，消除财报跳行小计误报）
-                if ft is not None:
+                if ft is not None and not _is_reconciliation_sum_formula(ft):
                     upper_ft = ft.upper()
                     if "SUM(" in upper_ft or "SUBTOTAL(" in upper_ft:
                         unquoted = re.sub(r'"(?:[^"]|"")*"', "", ft) if '"' in ft else ft
@@ -1385,22 +1682,57 @@ def scan_delivered_sheets(
                             rep_lo, rep_hi = rlist[-1][1], rlist[-1][2]
                             missed_rows: List[int] = []
                             if r > max_cov_r:
+                                # EQ 的折旧总计应覆盖第 6 行起的资产，包括首段及分段 SUM 之间的明细。
+                                if (eq_depreciation and c == target_col and c in (5, 6, 10, 15, 16, 17, 18, 19)
+                                        and _grid_val(grid_d, r, 1) == "合计"):
+                                    included = _parse_pure_positive_additive_same_col(ft, sname, c)
+                                    if included:
+                                        missed_rows.extend(
+                                            i for i in range(6, max_cov_r)
+                                            if i not in included
+                                            and (_grid_val(grid_d, i, 2) or _grid_val(grid_f, i, 2))
+                                            and _has_numeric_or_detail_formula(grid_d, grid_f, i, c)
+                                        )
                                 for scan_r in range(max_cov_r + 1, r):
                                     if scan_r in cov_rows:
                                         continue
                                     if _is_row_section_break(grid_d, grid_f, scan_r, target_col, max_c, row_header_cache):
                                         break
+                                    if c == target_col and _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
+                                        maps = additive_maps_by_col.get(target_col)
+                                        if maps is None:
+                                            maps = _build_positive_additive_maps(
+                                                grid_f, is_sparse_f, f_by_row, sname, target_col
+                                            )
+                                            additive_maps_by_col[target_col] = maps
+                                        if _is_covered_by_child_sum(scan_r, cov_rows, maps[0]):
+                                            continue
+                                        if _is_explicit_plus_term_in_covered(
+                                            scan_r, target_col, cov_rows, sname, grid_f, is_sparse_f, f_by_row
+                                        ):
+                                            continue
+                                    if c == target_col and _is_reconciled_control_row(
+                                        scan_r, r, c, sname, grid_f, is_sparse_f, f_by_row
+                                    ):
+                                        break
+                                    if _is_semantic_section_break(grid_d, grid_f, r, scan_r, max_cov_r):
+                                        break
                                     if _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
                                         candidate_ft = _get_formula_text_at(
                                             grid_f, is_sparse_f, f_by_row, scan_r, target_col
                                         )
-                                        if candidate_ft is not None and _cell_depends_on_same_sheet(
-                                            (scan_r, target_col),
-                                            (r, c),
-                                            sname,
-                                            grid_f,
-                                            is_sparse_f,
-                                            f_by_row,
+                                        if candidate_ft is not None and (
+                                            _cell_depends_on_same_sheet(
+                                                (scan_r, target_col),
+                                                (r, c),
+                                                sname,
+                                                grid_f,
+                                                is_sparse_f,
+                                                f_by_row,
+                                            )
+                                            or _is_sumif_subset_of_covered(
+                                                candidate_ft, target_col, cov_rows
+                                            )
                                         ):
                                             continue
                                         if c == target_col:
@@ -1421,17 +1753,41 @@ def scan_delivered_sheets(
                                         continue
                                     if _is_row_section_break(grid_d, grid_f, scan_r, target_col, max_c, row_header_cache):
                                         break
+                                    if c == target_col and _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
+                                        maps = additive_maps_by_col.get(target_col)
+                                        if maps is None:
+                                            maps = _build_positive_additive_maps(
+                                                grid_f, is_sparse_f, f_by_row, sname, target_col
+                                            )
+                                            additive_maps_by_col[target_col] = maps
+                                        if _is_covered_by_child_sum(scan_r, cov_rows, maps[0]):
+                                            continue
+                                        if _is_explicit_plus_term_in_covered(
+                                            scan_r, target_col, cov_rows, sname, grid_f, is_sparse_f, f_by_row
+                                        ):
+                                            continue
+                                    if c == target_col and _is_reconciled_control_row(
+                                        scan_r, r, c, sname, grid_f, is_sparse_f, f_by_row
+                                    ):
+                                        break
+                                    if _is_semantic_section_break(grid_d, grid_f, r, scan_r, max_cov_r):
+                                        break
                                     if _has_numeric_or_detail_formula(grid_d, grid_f, scan_r, target_col):
                                         candidate_ft = _get_formula_text_at(
                                             grid_f, is_sparse_f, f_by_row, scan_r, target_col
                                         )
-                                        if candidate_ft is not None and _cell_depends_on_same_sheet(
-                                            (scan_r, target_col),
-                                            (r, c),
-                                            sname,
-                                            grid_f,
-                                            is_sparse_f,
-                                            f_by_row,
+                                        if candidate_ft is not None and (
+                                            _cell_depends_on_same_sheet(
+                                                (scan_r, target_col),
+                                                (r, c),
+                                                sname,
+                                                grid_f,
+                                                is_sparse_f,
+                                                f_by_row,
+                                            )
+                                            or _is_sumif_subset_of_covered(
+                                                candidate_ft, target_col, cov_rows
+                                            )
                                         ):
                                             break
                                         if c == target_col:
@@ -1462,7 +1818,11 @@ def scan_delivered_sheets(
                                         "sumRange": f"{cl_lbl}{rep_lo}:{cl_lbl}{rep_hi}",
                                         "lastDataRow": last_data_row,
                                         "missedRows": missed_rows,
-                                        "message": f"{sname}!{coord} 公式 {ft} 仅覆盖至第 {max_cov_r} 行，漏计下方连续数据行（末行第 {last_data_row} 行）",
+                                        "message": (
+                                            f"{sname}!{coord} 公式 {ft} 未覆盖 {len(missed_rows)} 行明细，首个漏计行为第 {missed_rows[0]} 行"
+                                            if missed_rows[0] < max_cov_r else
+                                            f"{sname}!{coord} 公式 {ft} 仅覆盖至第 {max_cov_r} 行，漏计下方连续数据行（末行第 {last_data_row} 行）"
+                                        ),
                                     }
                                 )
 
@@ -2401,6 +2761,10 @@ def verify_one(
     allow_placeholders: bool = False,
     recalc: bool = False,
     cache_dir: Optional[Path] = None,
+    *,
+    _templates: Optional[_BatchTemplates] = None,
+    eq_scans: Optional[str] = None,
+    eq_extract: bool = False,
 ) -> Dict[str, Any]:
     del_path = Path(delivered)
     if not del_path.exists():
@@ -2438,11 +2802,18 @@ def verify_one(
         (cache_dir if cache_dir is not None else _default_fp_cache_dir()) is not None
     )
     tpl_sha: Optional[str] = None
+    snapshot = None
     if tpl_path and tpl_cache_enabled:
-        try:
-            tpl_sha = _file_sha256(tpl_path)
-        except Exception:
-            tpl_sha = None
+        if _templates is not None:
+            snapshot = _templates.snapshot(tpl_path)
+        # Always hash the exact bytes to be parsed, including on a repeated path.
+        if snapshot is not None:
+            tpl_sha = hashlib.sha256(snapshot).hexdigest()
+        else:
+            try:
+                tpl_sha = _file_sha256(tpl_path)
+            except Exception:
+                tpl_sha = None
 
     # 交付文件与模板是同一物理文件且无模板缓存时，交付公式即模板公式，省去冷路径再读一次模板
     skip_template_load = False
@@ -2482,7 +2853,7 @@ def verify_one(
             tpl_preload_thread.start()
 
     pipeline_result = None
-    if not tieout:
+    if not tieout and eq_scans is None:
         pipeline_result = _try_group_pipeline(
             del_path,
             stale_years or [],
@@ -2499,6 +2870,8 @@ def verify_one(
         tpl_preload_thread.join()
         if tpl_preload_box:
             tpl_preloaded = tpl_preload_box[0]
+    elif not skip_template_load and snapshot is not None:
+        tpl_preloaded = _templates.load(tpl_sha, snapshot)
 
     if tpl_path:
         if skip_template_load:
@@ -2550,6 +2923,13 @@ def verify_one(
         )
         checks.update(scan_res)
 
+    if eq_scans is not None:
+        from eq_scans import check_scans
+
+        checks["eqScans"] = check_scans(
+            eq_scans, del_d_grids, failures, warnings, extract=eq_extract
+        )
+
     if tieout:
         tieout_path = Path(tieout)
         if not tieout_path.exists():
@@ -2578,6 +2958,8 @@ def run_verify(args: argparse.Namespace) -> Dict[str, Any]:
         stale_years=_parse_stale_years(args.stale_year),
         cutoff=args.cutoff,
         tieout=args.tieout,
+        eq_scans=getattr(args, "eq_scans", None),
+        eq_extract=bool(getattr(args, "eq_extract", False)),
         allow_placeholders=bool(args.allow_placeholders),
         recalc=bool(getattr(args, "recalc", False)),
         cache_dir=cache_dir,
@@ -2607,6 +2989,7 @@ def _verify_batch_one(
     tieout: Optional[str] = None,
     allow_placeholders: bool = False,
     cache_dir: Optional[Path] = None,
+    _templates: Optional[_BatchTemplates] = None,
 ) -> Dict[str, Any]:
     """verify-batch 的单文件入口：缺失路径或读取异常都隔离为 verify_error。"""
     try:
@@ -2621,6 +3004,7 @@ def _verify_batch_one(
             allow_placeholders=bool(allow_placeholders),
             recalc=False,
             cache_dir=cache_dir,
+            _templates=_templates,
         )
     except Exception as exc:
         return _verify_batch_error_result(delivered, template, exc)
@@ -2681,8 +3065,10 @@ def _load_verify_jobs(args: argparse.Namespace) -> List[Dict[str, Any]]:
 def _run_verify_jobs(jobs, workers):
     import concurrent.futures
 
+    templates = _BatchTemplates() if sum(bool(j.get("template")) for j in jobs) > 1 else None
+
     def run(job):
-        return _verify_batch_one(**job)
+        return _verify_batch_one(**job, _templates=templates)
 
     if workers == 1:
         return [run(job) for job in jobs]
@@ -2706,6 +3092,34 @@ def _run_verify_jobs(jobs, workers):
             pass
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(run, jobs))
+
+
+def _batch_summary(results):
+    """Report issues and unchecked scope, leaving full evidence to --full-results."""
+    issues = []
+    unchecked = {}
+    for index, result in enumerate(results):
+        skipped = tuple(sorted(k for k, check in result["checks"].items()
+                               if check.get("checked") is not True))
+        if skipped:
+            unchecked.setdefault(skipped, []).append(index)
+        if result["passed"] and not result["warnings"] and not result["failures"]:
+            continue
+        issue = {"index": index, "delivered": result["delivered"], "passed": result["passed"]}
+        for key, count in (("failures", "failureCount"), ("warnings", "warningCount")):
+            entries = result[key]
+            issue[count] = len(entries)
+            if entries:
+                issue[key] = [
+                    {k: entry[k] for k in ("type", "location") if k in entry}
+                    for entry in entries[:10]
+                ]
+        issues.append(issue)
+    return {
+        "issues": issues,
+        "unchecked": [{"checks": list(names), "indexes": indexes}
+                      for names, indexes in unchecked.items()],
+    }
 
 
 def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2733,6 +3147,22 @@ def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
     failed_cnt = len(results) - passed_cnt
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
+    out_payload: Dict[str, Any] = {
+        "passed": failed_cnt == 0,
+        "command": "verify-batch",
+        "total": len(results),
+        "passedCount": passed_cnt,
+        "failedCount": failed_cnt,
+        "elapsedMs": elapsed_ms,
+    }
+    if batch_recalc_info is not None:
+        out_payload["recalcBatch"] = batch_recalc_info
+    if getattr(args, "summary", False):
+        out_payload.update(_batch_summary(results))
+        if batch_recalc_info is not None:
+            batch_recalc_info.pop("detail")
+        return out_payload
+
     if getattr(args, "full_results", False):
         output_results: List[Dict[str, Any]] = []
         for r in results:
@@ -2750,17 +3180,7 @@ def run_verify_batch(args: argparse.Namespace) -> Dict[str, Any]:
             }
             for r in results
         ]
-    out_payload: Dict[str, Any] = {
-        "passed": failed_cnt == 0,
-        "command": "verify-batch",
-        "total": len(results),
-        "passedCount": passed_cnt,
-        "failedCount": failed_cnt,
-        "elapsedMs": elapsed_ms,
-        "results": output_results,
-    }
-    if batch_recalc_info is not None:
-        out_payload["recalcBatch"] = batch_recalc_info
+    out_payload["results"] = output_results
     return out_payload
 
 
@@ -2777,6 +3197,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--cutoff", help="基准日 YYYY-MM-DD，拦截数据区后空白区误拖未来日期")
     p_ver.add_argument("--tieout", help="Decimal 分级核平规则 JSON 文件路径")
     p_ver.add_argument("--allow-placeholders", action="store_true", help="允许残留占位符（默认拦截 XXXX/撰写要求/示例）")
+    p_ver.add_argument("--eq-scans", help="EQ 扫描件目录或 RAR，检查附件索引、双证配对与重复内容")
+    p_ver.add_argument("--eq-extract", action="store_true", help="与 --eq-scans 联用，离线抽取脱敏候选字段并与底稿核对错证/错额/缺页")
     p_ver.add_argument("--recalc", action="store_true", help="校验前先调用 excel_batch.ps1 -Action recalc 触发 Excel 全表重算")
     p_ver.add_argument("--cache-dir", help="模板指纹缓存目录（可选）")
 
@@ -2790,23 +3212,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--recalc", action="store_true", help="批验收前在单个 Excel COM 会话内统一重算全部工作簿")
     p_bat.add_argument("--max-workers", type=int, default=4, help="并发数（默认 4；大批量自动用多进程，小批量用线程）")
     p_bat.add_argument("--cache-dir", help="模板指纹缓存目录（可选）")
-    p_bat.add_argument("--full-results", action="store_true", help="返回每个 job 的完整验证明细（含 checks/failures/warnings 与 exitCode）")
+    output = p_bat.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", help="单行 JSON，仅列异常任务、各类前 10 项定位和未检查范围")
+    output.add_argument("--full-results", action="store_true", help="返回每个 job 的完整验证明细（含 checks/failures/warnings 与 exitCode）")
     return parser
 
 
-def _print_json_result(res: Any) -> None:
+def _print_json_result(res: Any, *, compact: bool = False) -> None:
     """stdout 输出统一格式化 JSON；orjson 可用时 C 速序列化，失败自动回退 stdlib。"""
     orj = _get_orjson()
     if orj is not None:
         try:
-            sys.stdout.write(orj.dumps(res, option=orj.OPT_INDENT_2).decode("utf-8"))
+            sys.stdout.write(orj.dumps(res, option=0 if compact else orj.OPT_INDENT_2).decode("utf-8"))
             sys.stdout.write("\n")
             return
         except Exception:
             pass
     import json
 
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    opts = {"separators": (",", ":")} if compact else {"indent": 2}
+    print(json.dumps(res, ensure_ascii=False, **opts))
 
 
 def main() -> int:
@@ -2819,24 +3244,16 @@ def main() -> int:
             return 0 if res["passed"] else 1
         if args.command == "verify-batch":
             res = run_verify_batch(args)
-            _print_json_result(res)
+            _print_json_result(res, compact=args.summary)
             return 0 if res["passed"] else 1
         raise ValueError(f"未知子命令：{args.command}")
     except Exception as exc:
-        import json
-
-        print(
-            json.dumps(
-                {
-                    "passed": False,
-                    "checks": {},
-                    "failures": [{"type": "runtime_error", "message": str(exc)}],
-                    "warnings": [],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _print_json_result({
+            "passed": False,
+            "checks": {},
+            "failures": [{"type": "runtime_error", "message": str(exc)}],
+            "warnings": [],
+        }, compact=getattr(args, "summary", False))
         return 1
 
 

@@ -835,6 +835,158 @@ class TestSumRangeCases(unittest.TestCase):
             self.assertEqual(failures, normal_failures)
             self.assertEqual(warnings, normal_warnings)
 
+    def test_dash_placeholder_is_section_break_not_missed_detail(self):
+        """EU pattern: pure dash '—' is non-numeric text ignored by Excel SUM."""
+        cells: Dict[str, Any] = {
+            "A1": "项目", "B1": "公允价值变动",
+            "A10": "公允价值变动", "B10": "=ROUND(SUM(B11:B12),2)",
+            "A11": "明细1", "B11": 100,
+            "A12": "明细2", "B12": 200,
+            "A13": "账面价值", "B13": "—",
+        }
+        res = _run_verify([("明细表", cells)])
+        self.assertEqual([f for f in res["failures"] if f.get("type") == "sum_range_truncated"], [])
+
+        # Counterexample: if B13 holds a real numeric value (even 0 or 50), MUST intercept.
+        cells_num = dict(cells, B13=50)
+        res_num = _run_verify([("明细表", cells_num)])
+        _assert_missed(self, res_num, "明细表", "B10", 13)
+
+    def test_sumif_subset_of_covered_rows_exempted_but_non_subset_intercepted(self):
+        """EI3 pattern vs KF pattern: SUMIF whose sum_range is strictly inside
+        cov_rows is a provable derived subtotal; SUMIFS outside cov_rows is NOT."""
+        # EI3 pattern: F10 sums F13:F15; F16/F17 are SUMIF over F13:F15 -> provably derived.
+        ei3_cells: Dict[str, Any] = {
+            "D12": "类型", "F12": "借方", "G12": "贷方",
+            "F10": '=IF(SUM(F13:F15)=SUM(G13:G15),"借贷平衡",SUM(F13:F15)-SUM(G13:G15))',
+            "D13": "重分类", "F13": 100, "G13": 100,
+            "D14": "审计调整", "F14": 200, "G14": 200,
+            "D15": "重分类", "F15": 50, "G15": 50,
+            "D16": "重分类", "F16": "=SUMIF($D$13:$D$15,$D$16,F13:F15)", "G16": "=SUMIF($D$13:$D$15,$D$16,G13:G15)",
+            "D17": "审计调整", "F17": "=SUMIF($D$13:$D$15,$D$17,F13:F15)", "G17": "=SUMIF($D$13:$D$15,$D$17,G13:G15)",
+        }
+        res_ei3 = _run_verify([("调整分录汇总", ei3_cells)])
+        self.assertEqual([f for f in res_ei3["failures"] if f.get("type") == "sum_range_truncated"], [])
+
+        # KF counterexample: F18 sums ONLY F16:F16, missing sibling F17 whose sum_range is F13:F15 (not in {16}).
+        kf_cells = dict(ei3_cells)
+        kf_cells["F10"] = "平衡"
+        kf_cells["F18"] = "=ROUND(SUM(F16:F16)-SUM(G16:G16),2)"
+        res_kf = _run_verify([("调整分录汇总", kf_cells)])
+        _assert_missed(self, res_kf, "调整分录汇总", "F18", 17)
+
+    def test_child_sum_covered_rows_exempted_but_uncovered_sibling_caught(self):
+        """EC/ED/KE pattern: B22=ROUND(SUM(B23:B25),2) already contains B23:B25,
+        so B26=ROUND(SUM(B21:B22),2) must NOT flag B23:B25, while missing B27 IS caught."""
+        cells: Dict[str, Any] = {
+            "A21": "单项计提", "B21": 100,
+            "A22": "按组合计提", "B22": "=ROUND(SUM(B23:B25),2)",
+            "A23": "其中：组合1", "B23": 10,
+            "A24": "组合2", "B24": 20,
+            "A25": "组合3", "B25": 30,
+            "A26": "合计", "B26": "=ROUND(SUM(B21:B22),2)",
+        }
+        res_ok = _run_verify([("坏账准备", cells)])
+        _assert_no_truncation(self, res_ok)
+
+        cells_bad = dict(cells)
+        cells_bad["A26"] = "其他组合"
+        cells_bad["B26"] = 40
+        cells_bad["A27"] = "合计"
+        cells_bad["B27"] = "=ROUND(SUM(B21:B22),2)"
+        res_bad = _run_verify([("坏账准备", cells_bad)])
+        _assert_missed(self, res_bad, "坏账准备", "B27", 26)
+
+    def test_explicit_plus_term_covered_exempted_but_minus_intercepted(self):
+        """EI1 old pattern: B11 = SUMIF(...)+B12 covers B12; subtraction -B12 MUST NOT exempt."""
+        cells: Dict[str, Any] = {
+            "A10": "存货A", "B10": 100,
+            "A11": "其他", "B11": "=SUMIF($A$1:$A$2,$A11,$B$1:$B$2)+B12",
+            "A12": "土地储备", "B12": 50,
+            "A13": "合计", "B13": "=ROUND(SUM(B10:B11),2)",
+        }
+        res_ok = _run_verify([("披露1", cells)])
+        _assert_no_truncation(self, res_ok)
+
+        cells_sub = dict(cells, B11="=SUMIF($A$1:$A$2,$A11,$B$1:$B$2)-B12", A12="未覆盖明细")
+        res_sub = _run_verify([("披露1", cells_sub)])
+        _assert_missed(self, res_sub, "披露1", "B13", 12)
+
+    def test_semantic_section_breaks_and_counterexamples(self):
+        """Reconciliation rows, Chinese numeral heading shifts, and memo '其中：'/'加：' break cleanly."""
+        # 1) Chinese numeral heading transition: 一、... stops at 二、...
+        sec_cells: Dict[str, Any] = {
+            "B6": "一、账面余额合计", "C6": "=SUM(C7:C8)",
+            "B7": "明细A", "C7": 100,
+            "B8": "明细B", "C8": 200,
+            "B9": "二、坏账准备", "C9": 30,
+        }
+        _assert_no_truncation(self, _run_verify([("审定表", sec_cells)]))
+        # Counterexample: grand total '合计' MUST NOT stop at '二、坏账准备' if unlabeled?
+        # Here C6 labeled '合计' does NOT start with '一、', so C9 IS caught as missed row.
+        grand_cells = dict(sec_cells, B6="合计")
+        _assert_missed(self, _run_verify([("审定表", grand_cells)]), "审定表", "C6", 9)
+
+        # 2) Reconciliation row after bottom-total stops cleanly
+        recon_cells: Dict[str, Any] = {
+            "B3": "小计", "C3": "=ROUND(SUM(C4:C5),2)",
+            "B4": "项目A", "C4": 10,
+            "B5": "项目B", "C5": 20,
+            "B6": "与披露1核对", "C6": 30,
+        }
+        _assert_no_truncation(self, _run_verify([("披露2", recon_cells)]))
+
+        # 3) '其中：' memo row immediately after covered row stops cleanly
+        memo_cells: Dict[str, Any] = {
+            "B6": "递延所得税费用", "H6": 10,
+            "B7": "当期所得税费用", "H7": 20,
+            "B8": "其中：本期应纳", "H8": 15,
+            "B9": "合计", "H9": "=ROUND(SUM(H6:H7),2)",
+        }
+        _assert_no_truncation(self, _run_verify([("所得税审定表", memo_cells)]))
+        # Counterexample: ordinary detail row between H7 and H9 MUST still be caught
+        missed_cells = dict(memo_cells, B8="附加调整费用")
+        _assert_missed(self, _run_verify([("所得税审定表", missed_cells)]), "所得税审定表", "H9", 8)
+
+    def test_sum_plus_args_and_reconciliation_checks_with_counterexamples(self):
+        """EH old SUM(E33+E34+E40), FF IF(B4>=SUM(B5:B10),TRUE,...), and EB new cross-sheet control row."""
+        # 1) EH old: E41=ROUND(SUM(E33+E34+E40),2) makes E40 a non-overlapping sibling of E34
+        eh_cells: Dict[str, Any] = {
+            "D33": "单项", "E33": 10,
+            "D34": "组合合计", "E34": "=SUM(E35:E39)",
+            "D35": "c1", "E35": 1, "D36": "c2", "E36": 2,
+            "D37": "c3", "E37": 3, "D38": "c4", "E38": 4, "D39": "c5", "E39": 5,
+            "D40": "组合6", "E40": 6,
+            "D41": "合计", "E41": "=ROUND(SUM(E33+E34+E40),2)",
+        }
+        _assert_no_truncation(self, _run_verify([("明细表", eh_cells)]))
+        # Counterexample: if E41 omits E40, E34 MUST catch E40
+        eh_bad = dict(eh_cells, E41="=ROUND(SUM(E33+E34),2)")
+        _assert_missed(self, _run_verify([("明细表", eh_bad)]), "明细表", "E34", 40)
+
+        # 2) FF 披露2!B21: IF(B4>=SUM(B5:B10),TRUE,B4-SUM(B5:B10)) is a sanity check, not a column total
+        ff_cells: Dict[str, Any] = {
+            "A4": "社保", "B4": 100,
+            "A5": "医疗", "B5": 50,
+            "A6": "工伤", "B6": 20,
+            "A7": "公积金", "B7": 30,
+            "A8": "核对", "B8": "=IF(B4>=SUM(B5:B6),TRUE,B4-SUM(B5:B6))",
+        }
+        _assert_no_truncation(self, _run_verify([("披露2", ff_cells)]))
+
+        # 3) EB new 披露4!K9: cross-sheet control line checked by K16=IF(K15-K3-K9=0,TRUE,...)
+        eb_cells: Dict[str, Any] = {
+            "A3": "分类小计", "K3": 10,
+            "A9": "指定小计", "K9": "=ROUND(SUM(K10:K11),2)",
+            "A10": "a", "K10": 20, "A11": "b", "K11": 30,
+            "K12": "=披露2!D3+披露2!D9",
+            "K13": "=IF(K12-K3-K9=0,TRUE,K12-K3-K9)",
+        }
+        _assert_no_truncation(self, _run_verify([("披露4", eb_cells)]))
+        # Counterexample: same-sheet line without cross-sheet control check MUST still be caught
+        eb_bad = dict(eb_cells, K12="=K10+K11")
+        _assert_missed(self, _run_verify([("披露4", eb_bad)]), "披露4", "K9", 12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

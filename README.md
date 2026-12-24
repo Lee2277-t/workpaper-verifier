@@ -70,6 +70,18 @@ python audit_verify.py verify --delivered ".\成品.xlsx" --template ".\模板.x
 
 不指定 `--template` 也能单独扫描交付文件中的错误值、`SUM` 截断、占位符、旧年份和日期。
 
+### EQ 固定资产附件
+
+```powershell
+python -B audit_verify.py verify --delivered "交付/EQ.xlsx" --template "模板/EQ.xlsx" --eq-scans "资料/附件.rar"
+```
+
+单份 `verify` 可选 `--eq-scans`，支持目录或 RAR，后者需安装 7-Zip。仅检查 PDF、PNG、JPG、JPEG。按文件名开头的 EQ3、EQ4、EQ7-1、EQ7-2 索引和序号，核对增加表 O、减少表 M、房屋表 Q、车辆表 L。每个索引在底稿中应单独占一个目标单元格。车辆同一索引要求文件名分别带“登记证”和“行驶证”。
+
+查看 `checks.eqScans` 及 `failures`。缺件、重复编号、工作表错配、文件特征不符或不同索引共用相同内容都会阻止通过。共用同一凭证时先核实证据关系。无编号的辅助文件计入 `unindexed`，不参与索引匹配。检查文件特征和重复内容不能替代正文核对。
+
+文件名含“盘点照片”的 PDF 在有 Poppler `pdftoppm` 时另做 512 像素灰度缩略图比对，重复画面在 `warnings` 中给出页码，渲染不可用时标明未检查。相同缩略图只提供复核线索，不能据此确定实际盘点数。
+
 ### 批量验收
 
 ```powershell
@@ -84,6 +96,10 @@ python audit_verify.py verify-batch `
 批量验收使用 `--dir` 或 `--manifest`，二选一。目录模式扫描 `.xlsx` 和 `.xlsm`，跳过 Excel 临时文件。清单可用非空数组或 `{"jobs":[{"delivered":"out.xlsx","template":"source.xlsx","allowPlaceholders":false}]}`。请使用实际 JSON 布尔值和年份数组。空目录、空清单、缺少文件路径或字符串形式的布尔开关会在重算前报错。
 
 默认返回摘要。快速填写调用 `--full-results` 获取逐项完整报告。串行、线程和进程模式均保持任务顺序，正常报告返回交付文件与模板的解析路径。批次退出码 1 时仍需逐条查看 `passed`、`exitCode` 与 `failures`。
+
+Agent 先看异常时可用 `python -B audit_verify.py verify-batch --manifest "jobs.json" --summary`。单行 JSON 保留批次通过数、失败数和已请求的重算结论，`issues` 只列失败或带警告的任务。每项给出从 0 开始的序号、交付路径、通过状态、错误和警告总数，各列前 10 项的类型和位置。即使 `passed` 为真也要查看警告，特别是公式被改写的情况。`unchecked` 按任务序号分组列出未执行的检查。需要全部明细时改用 `--full-results`，两种选项不能同时指定。
+
+同一批次的串行或线程任务会按模板内容复用已解析的公式。相同文件的不同副本可共享，文件内容变化后会重新解析。交付件、公式对比、宏和业务规则仍逐项检查。磁盘指纹优先且只读，`templateCacheHit` 仅指磁盘命中。单个模板超过 16 MiB 或公式表超过剩余内存预算时仍可正常审核。批次内公式表的估算预算为 32 MiB，批次结束即释放，多进程任务各自读取模板。
 
 **显式要求重算时，必须取得重算成功证据。** 单件和批量的 `--recalc` 失败都会报告 `recalc_failed`。批量重算以解析路径去重，同一工作簿可按多套规则分别审核。当前 Excel 接口仅提供整批重算结论，若重算失败，无法确认重算成功的工作簿一律不放行。文件不存在等异常保留各自的 `verify_error`。未传 `--recalc` 时按现有缓存验收。
 
@@ -141,6 +157,12 @@ python audit_verify.py verify-batch `
 
 ## 重要边界
 
+快速填写调用 `excel_batch.ps1 -Action fill-batch` 或 Excel 常驻进程时，连续的普通日期和金额会合并写入。批注、合并格和需要核对旧值的写入仍逐格处理。重算后按工作表统计公式总数，错误公式仍单独检查并返回位置。
+
+连续处理多批任务时，快速填写可加 `--excel-daemon` 复用同一个隐藏 Excel 会话。客户端先查询已有会话。若需要新建会话，Windows PowerShell 优先以隐藏窗口方式启动。仅在进程以 0 退出且未就绪时，才尝试一次备用启动方式。普通单次调用仍按原方式退出。
+
+使用 `date: true` 时，Excel COM 按工作簿的日期系统换算，1900 系统支持从 1900-03-01 起的日期，1904 系统支持从 1904-01-01 起的日期。直接使用 `xlsx_fast.py` 写入日期时仍会拒绝 1904 系统的工作簿。若此前通过 Excel COM 向 1904 系统模板填写过日期，请对照原始资料核对日期和期间。
+
 - **先保存/重算再看值**：工具读取的是 Excel 文件里的缓存值。若在别的程序里改了公式但没有触发 Excel 重算/保存，缓存值可能还是旧的。可在检查前用 `--recalc`（Windows + Excel），或先在 Excel 中打开、全量计算并保存。
 - **只支持 `.xlsx` / `.xlsm`**：旧 `.xls`、`.xlsb`、`.ods` 不在验收目标内；xlsx 内部结构损坏时按运行错误或回退路径处理。
 - **数组公式**：必要时会回退到 `openpyxl` 读取，速度会下降但保持原有检查语义。
@@ -184,9 +206,6 @@ python -m unittest discover -s tests -p "test_*.py"
 audit_verify.py      验收入口（verify / verify-batch）
 xlsx_fast.py         读取与解析引擎（calamine + lxml）
 excel_batch.ps1      Windows Excel COM 重算辅助（仅 --recalc 需要）
-excel_com_common.ps1 Excel COM 共用函数，和批量重算脚本一起保留
-excel_daemon.ps1     可选的常驻 Excel COM 服务
-excel_daemon_client.py  常驻服务客户端（WORKPAPER_EXCEL_DAEMON=1 时启用）
 requirements.txt     运行与测试依赖
 tests/               合成夹具回归测试
 ```

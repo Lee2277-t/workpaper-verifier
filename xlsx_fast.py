@@ -29,6 +29,7 @@ from datetime import date as _date
 from datetime import datetime as _datetime
 from datetime import timedelta as _timedelta
 from decimal import Decimal, InvalidOperation
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -701,7 +702,7 @@ def _openpyxl_read_sheets_errors(path: Path, snames: List[str]) -> Dict[str, Dic
 
 
 def _read_workbook_xml_and_blobs(
-    path: Path,
+    path: Path | BytesIO,
     need_formulas: bool,
     need_errors: bool,
     need_header_meta: bool = True,
@@ -710,7 +711,7 @@ def _read_workbook_xml_and_blobs(
     sheet_order: List[str] = []
     meta: Dict[str, Dict[str, Any]] = {}
     blobs: Dict[str, bytes] = {}
-    if path.suffix.lower() not in (".xlsx", ".xlsm"):
+    if not isinstance(path, BytesIO) and path.suffix.lower() not in (".xlsx", ".xlsm"):
         return sheet_order, meta, blobs
     try:
         with zipfile.ZipFile(path, "r") as zf:
@@ -1002,7 +1003,7 @@ def read_workbook_values_and_sparse(
     return sheetnames, d_grids, f_sparse, xml_meta
 
 
-def read_workbook_formulas_sparse(path: Path) -> Tuple[List[str], Dict[str, List[Tuple[int, int, str]]]]:
+def read_workbook_formulas_sparse(path: Path | BytesIO) -> Tuple[List[str], Dict[str, List[Tuple[int, int, str]]]]:
     """仅读取模板公式列表（不加载全表值矩阵），供 verify 未命中缓存时极速比对。"""
     sheet_order, xml_meta, xml_blobs = _read_workbook_xml_and_blobs(
         path, need_formulas=True, need_errors=False, need_header_meta=False
