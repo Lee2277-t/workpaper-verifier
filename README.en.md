@@ -15,6 +15,7 @@ Runs 100% locally with zero network calls and emits structured JSON plus exit co
 - **Exact `Decimal` tie-outs (`--tieout`)**: Cent-accurate reconciliation rules across sheets without floating-point drift.
 - **Batch verification (`verify-batch`)**: Supports `--dir` / `--manifest`, `--summary` compact anomaly JSON, and content-keyed in-batch template formula reuse (16 MiB template / 32 MiB memory budget).
 - **EQ fixed-asset scan checks (`--eq-scans`)**: Matches directory or RAR attachments (requires 7-Zip) against EQ3/EQ4/EQ7-1/EQ7-2 sheets, checks vehicle dual-certificate pairs and duplicate hashes, with optional WinRT OCR/render-hash helper (`eq_ocr.ps1`).
+- **Optional hygiene & SARIF (`--check-hygiene`, `--sarif`)**: Inspects OOXML zip entries directly for external workbook links, hidden/veryHidden sheets, and volatile formulas (`NOW`/`TODAY`/`RAND`/`RANDBETWEEN`/`INDIRECT`/`OFFSET`), and exports SARIF 2.1.0 reports for CI code-scanning views.
 - **Optional Windows Excel COM (`--recalc`, `--excel-daemon`)**: Batches contiguous date/amount writes and guards recalculation failures explicitly (`recalc_failed`).
 
 ## Quick Start

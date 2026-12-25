@@ -63,6 +63,8 @@ python audit_verify.py verify `
 - `--cutoff`：基准日 `YYYY-MM-DD`，用于空白区未来日期检查。
 - `--allow-placeholders`：允许模板占位符残留（默认拦截）。
 - `--cache-dir`：模板公式指纹缓存目录（可选，只读复用；缓存由配套预检工具生成）。
+- `--check-hygiene`：可选（借鉴开源表格审计工具），直接扫描 OOXML 压缩包中的外部工作簿链接、隐藏/深度隐藏工作表及易失性公式（`NOW` / `TODAY` / `RAND` / `RANDBETWEEN` / `INDIRECT` / `OFFSET`），结果写入 `checks.hygiene` 并记为告警。
+- `--sarif <路径>`：可选，将 `failures` 与 `warnings` 导出为 SARIF 2.1.0 文件，便于 CI 代码扫描面板展示。
 - `--tieout`：勾稽核平规则 JSON，见下文。
 - `--recalc`：检查前先调用本机 Excel 全量重算。
 

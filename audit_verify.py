@@ -3201,6 +3201,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--eq-extract", action="store_true", help="与 --eq-scans 联用，离线抽取脱敏候选字段并与底稿核对错证/错额/缺页")
     p_ver.add_argument("--recalc", action="store_true", help="校验前先调用 excel_batch.ps1 -Action recalc 触发 Excel 全表重算")
     p_ver.add_argument("--cache-dir", help="模板指纹缓存目录（可选）")
+    p_ver.add_argument("--check-hygiene", action="store_true", help="额外扫描外链、隐藏/深度隐藏工作表及易失性函数（NOW/TODAY/RAND/INDIRECT/OFFSET）")
+    p_ver.add_argument("--sarif", help="可选，将 failures/warnings 导出为 SARIF 2.1.0 文件")
 
     p_bat = sub.add_parser("verify-batch", help="并行批量验收整批或整目录底稿")
     p_bat.add_argument("--dir", help="待验收底稿目录（自动扫 .xlsx/.xlsm）")
@@ -3240,6 +3242,35 @@ def main() -> int:
     try:
         if args.command == "verify":
             res = run_verify(args)
+            if getattr(args, "check_hygiene", False):
+                from hygiene_check import check_workbook_hygiene
+
+                hygiene = check_workbook_hygiene(args.delivered)
+                res.setdefault("checks", {})["hygiene"] = hygiene
+                if hygiene["externalLinks"]["count"]:
+                    res.setdefault("warnings", []).append({
+                        "type": "external_links",
+                        "message": f"检测到 {hygiene['externalLinks']['count']} 个外部工作簿链接",
+                    })
+                if hygiene["hiddenSheets"]["count"]:
+                    res.setdefault("warnings", []).append({
+                        "type": "hidden_sheets",
+                        "message": f"检测到 {hygiene['hiddenSheets']['count']} 张隐藏/深度隐藏工作表",
+                    })
+                if hygiene["volatileFormulas"]["count"]:
+                    res.setdefault("warnings", []).append({
+                        "type": "volatile_formulas",
+                        "message": f"检测到 {hygiene['volatileFormulas']['count']} 个易失性公式（NOW/TODAY/RAND/INDIRECT/OFFSET）",
+                    })
+            if getattr(args, "sarif", None):
+                from hygiene_check import result_to_sarif
+
+                sarif_path = Path(args.sarif)
+                sarif_path.parent.mkdir(parents=True, exist_ok=True)
+                sarif_path.write_text(
+                    json.dumps(result_to_sarif(res, args.delivered), ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
             _print_json_result(res)
             return 0 if res["passed"] else 1
         if args.command == "verify-batch":
