@@ -3262,6 +3262,19 @@ def main() -> int:
                         "type": "volatile_formulas",
                         "message": f"检测到 {hygiene['volatileFormulas']['count']} 个易失性公式（NOW/TODAY/RAND/INDIRECT/OFFSET）",
                     })
+                if hygiene["circularReferences"]["count"]:
+                    res.setdefault("warnings", []).append({
+                        "type": "circular_references",
+                        "location": hygiene["circularReferences"]["samples"][0]["location"],
+                        "message": f"检测到 {hygiene['circularReferences']['count']} 处同表循环引用",
+                    })
+                if hygiene["hardcodedInFormulaColumns"]["count"]:
+                    first_hc = hygiene["hardcodedInFormulaColumns"]["samples"][0]
+                    res.setdefault("warnings", []).append({
+                        "type": "hardcoded_in_formula_column",
+                        "location": f"{first_hc['sheet']}!{first_hc['cell']}",
+                        "message": f"检测到 {hygiene['hardcodedInFormulaColumns']['count']} 处公式列中疑似硬编码数值",
+                    })
             if getattr(args, "sarif", None):
                 from hygiene_check import result_to_sarif
 

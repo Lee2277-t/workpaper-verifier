@@ -53,6 +53,37 @@ class HygieneAndSarifTests(unittest.TestCase):
                 ["TODAY", "NOW"],
             )
 
+    def test_detects_circular_refs_and_hardcoded_formula_column_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cycles_and_hc.xlsx"
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Calc"
+            # 2-node cycle: A1 -> B1 -> A1 and self-ref C1 -> C1
+            ws["A1"] = "=B1+1"
+            ws["B1"] = "=A1+1"
+            ws["C1"] = "=C1*2"
+            # String literal mentioning own coordinate must NOT count as a cycle
+            ws["D1"] = '="D1"'
+            # Formula column E with 4 formulas sandwiching hardcoded constant 999 at E4
+            ws["E1"] = 10  # top input — must NOT be flagged
+            ws["E2"] = "=A1*2"
+            ws["E3"] = "=A1*3"
+            ws["E4"] = 999  # hardcoded override inside formula block!
+            ws["E5"] = "=A1*5"
+            ws["E6"] = "=A1*6"
+            ws["E7"] = 100  # bottom total/override outside sandwich — must NOT be flagged
+            wb.save(path)
+
+            hygiene = check_workbook_hygiene(path)
+            self.assertEqual(hygiene["circularReferences"]["count"], 2)
+            cycles = [item["cycle"] for item in hygiene["circularReferences"]["samples"]]
+            self.assertTrue(any(c == ["A1", "B1", "A1"] or c == ["B1", "A1", "B1"] for c in cycles))
+            self.assertTrue(any(c == ["C1", "C1"] for c in cycles))
+            self.assertEqual(hygiene["hardcodedInFormulaColumns"]["count"], 1)
+            self.assertEqual(hygiene["hardcodedInFormulaColumns"]["samples"][0]["cell"], "E4")
+            self.assertEqual(hygiene["hardcodedInFormulaColumns"]["samples"][0]["value"], "999")
+
     def test_result_to_sarif_maps_failures_and_warnings(self) -> None:
         sarif = result_to_sarif(
             {
