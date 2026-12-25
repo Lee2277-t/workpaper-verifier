@@ -1,4 +1,4 @@
 python-calamine>=0.2.0
-lxml>=5.0.0
+lxml>=6.2.1
 openpyxl>=3.1.5
 orjson>=3.9.0
