@@ -265,7 +265,7 @@ def check_workbook_hygiene(xlsx_path: str | Path, *, max_volatile_samples: int =
     }
 
 
-def result_to_sarif(report: dict[str, Any], delivered_path: str = "", tool_version: str = "1.1.0") -> dict[str, Any]:
+def result_to_sarif(report: dict[str, Any], delivered_path: str = "", tool_version: str = "1.2.0") -> dict[str, Any]:
     """Convert a verify JSON report into SARIF 2.1.0 for CI code-scanning views."""
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []

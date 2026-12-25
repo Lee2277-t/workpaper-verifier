@@ -1,0 +1,15 @@
+# workpaper-verifier
+
+> Fast, offline Python CLI gate for auditing Excel workpapers (`.xlsx` / `.xlsm`) before delivery. Zero uploads, zero network calls, exact `Decimal` tie-outs, structured JSON + exit codes (`0` pass, `1` fail).
+
+## Commands
+
+- `python -B audit_verify.py verify --delivered <xlsx> [--template <xlsx>] [--stale-year <YYYY>] [--cutoff <YYYY-MM-DD>] [--tieout <json>] [--eq-scans <dir|rar>] [--check-hygiene] [--sarif <path>] [--recalc]`
+- `python -B audit_verify.py verify-batch --dir <dir>|--manifest <json> [--summary|--full-results] [--max-workers 4]`
+- `python -m unittest discover -s tests -p "test_*.py"`
+
+## Checks
+
+- Formula preservation, VBA retention, Excel error tokens, truncated `SUM`/`SUBTOTAL` ranges, placeholder residuals, hardcoded old years, trailing future dates, exact `Decimal` tie-outs, EQ fixed-asset scan indexes (`eq_scans.py`).
+- Opt-in `--check-hygiene` (`hygiene_check.py`): external links, hidden/veryHidden sheets, volatile formulas, intra-sheet circular references, and hardcoded numeric constants inside formula columns.
+- Opt-in `--sarif`: exports SARIF 2.1.0 for CI code-scanning views.
